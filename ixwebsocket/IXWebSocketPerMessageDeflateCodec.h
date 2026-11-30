@@ -6,14 +6,16 @@
 
 #pragma once
 
-#ifdef IXWEBSOCKET_USE_ZLIB
+#include <ixwebsocket/IXWebSocketCodecConfig.h>
+
+#if IXWEBSOCKET_CODEC_USE_ZLIB
 #include "zlib.h"
 #endif
+#include "IXWebSocketSendData.h"
 #include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
-#include "IXWebSocketSendData.h"
 
 namespace ix
 {
@@ -36,10 +38,10 @@ namespace ix
         template<typename T>
         bool endsWithEmptyUnCompressedBlock(const T& value);
 
+#if IXWEBSOCKET_CODEC_USE_ZLIB
         int _flush;
         std::array<unsigned char, 1 << 14> _compressBuffer;
 
-#ifdef IXWEBSOCKET_USE_ZLIB
         z_stream _deflateState;
 #endif
     };
@@ -51,13 +53,16 @@ namespace ix
         ~WebSocketPerMessageDeflateDecompressor();
 
         bool init(uint8_t inflateBits, bool clientNoContextTakeOver);
-        bool decompress(const std::string& in, std::string& out);
+        bool decompress(const std::string& in,
+                        std::string& out,
+                        uint64_t maxOutputSize = 0,
+                        bool* limitExceeded = nullptr);
 
     private:
+#if IXWEBSOCKET_CODEC_USE_ZLIB
         int _flush;
         std::array<unsigned char, 1 << 14> _compressBuffer;
 
-#ifdef IXWEBSOCKET_USE_ZLIB
         z_stream _inflateState;
 #endif
     };

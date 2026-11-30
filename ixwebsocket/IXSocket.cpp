@@ -10,6 +10,7 @@
 #include "IXSelectInterrupt.h"
 #include "IXSelectInterruptFactory.h"
 #include "IXSocketConnect.h"
+#include "IXSocks5.h"
 #include <algorithm>
 #include <array>
 #include <assert.h>
@@ -43,7 +44,7 @@ namespace ix
 
     PollResultType Socket::poll(bool readyToRead,
                                 int timeoutMs,
-                                int sockfd,
+                                socket_t sockfd,
                                 const SelectInterruptPtr& selectInterrupt)
     {
         PollResultType pollResult = PollResultType::ReadyForRead;
@@ -111,43 +112,45 @@ namespace ix
                 readSelectInterruptRequest(selectInterrupt, &pollResult);
             }
         }
-        else if ((interruptFd != -1 && fds[1].revents & POLLIN) || (interruptEvent != nullptr && event != nullptr))
+        else if ((interruptFd != -1 && fds[1].revents & POLLIN) ||
+                 (interruptEvent != nullptr && event != nullptr))
         {
             // The InterruptEvent was signaled
             readSelectInterruptRequest(selectInterrupt, &pollResult);
         }
-        else if (sockfd != -1 && readyToRead && fds[0].revents & POLLIN)
+        else if (sockfd != static_cast<socket_t>(-1) && readyToRead && fds[0].revents & POLLIN)
         {
             pollResult = PollResultType::ReadyForRead;
         }
-        else if (sockfd != -1 && !readyToRead && fds[0].revents & POLLOUT)
+        else if (sockfd != static_cast<socket_t>(-1) && !readyToRead &&
+                 (fds[0].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)))
         {
-            pollResult = PollResultType::ReadyForWrite;
-
-#ifdef _WIN32
-            // On connect error, in async mode, windows will write to the exceptions fds
-            if (fds[0].revents & POLLERR)
+            int error = 0;
+            socklen_t length = sizeof(error);
+            if (getsockopt(
+                    sockfd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0)
             {
+                // Preserve the getsockopt error, rather than overwriting it with zero.
                 pollResult = PollResultType::Error;
             }
-#else
-            int optval = -1;
-            socklen_t optlen = sizeof(optval);
-
-            // getsockopt() puts the errno value for connect into optval so 0
-            // means no-error.
-            if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &optval, &optlen) == -1 || optval != 0)
+            else if (error != 0)
             {
+                Socket::setErrno(error);
                 pollResult = PollResultType::Error;
-
-                // set errno to optval so that external callers can have an
-                // appropriate error description when calling strerror
-                errno = optval;
             }
-#endif
+            else if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+            {
+                Socket::setErrno((fds[0].revents & POLLNVAL) ? EBADF : ECONNRESET);
+                pollResult = PollResultType::Error;
+            }
+            else
+            {
+                pollResult = PollResultType::ReadyForWrite;
+            }
         }
-        else if (sockfd != -1 && (fds[0].revents & POLLERR || fds[0].revents & POLLHUP ||
-                                  fds[0].revents & POLLNVAL))
+        else if (sockfd != static_cast<socket_t>(-1) &&
+                 (fds[0].revents & POLLERR || fds[0].revents & POLLHUP ||
+                  fds[0].revents & POLLNVAL))
         {
             pollResult = PollResultType::Error;
         }
@@ -217,6 +220,16 @@ namespace ix
         return true;
     }
 
+    bool Socket::accept(std::string& errMsg, const CancellationRequest& isCancellationRequested)
+    {
+        if (isCancellationRequested && isCancellationRequested())
+        {
+            errMsg = "Cancellation requested";
+            return false;
+        }
+        return accept(errMsg);
+    }
+
     bool Socket::connect(const std::string& host,
                          int port,
                          std::string& errMsg,
@@ -224,47 +237,93 @@ namespace ix
     {
         std::lock_guard<std::mutex> lock(_socketMutex);
 
-        if (!_selectInterrupt->clear()) return false;
+        if (!_selectInterrupt->clear())
+        {
+            return false;
+        }
 
-        _sockfd = SocketConnect::connect(host, port, errMsg, isCancellationRequested);
+        _sockfd = connectToHost(host, port, errMsg, isCancellationRequested);
         return _sockfd != -1;
+    }
+
+    void Socket::setProxyOptions(const ProxyOptions& options)
+    {
+        _proxyOptions = options;
+    }
+
+    int Socket::connectToHost(const std::string& host,
+                              int port,
+                              std::string& error,
+                              const CancellationRequest& cancelled)
+    {
+        if (_proxyOptions.host.empty())
+        {
+            return SocketConnect::connect(host, port, error, cancelled);
+        }
+        if (!Socks5::validate(_proxyOptions, error))
+        {
+            return -1;
+        }
+        int fd = SocketConnect::connect(_proxyOptions.host, _proxyOptions.port, error, cancelled);
+        if (fd != -1 && !Socks5::connect(fd, host, port, _proxyOptions, error, cancelled))
+        {
+            Socket::closeSocket(fd);
+            return -1;
+        }
+        return fd;
     }
 
     void Socket::close()
     {
         std::lock_guard<std::mutex> lock(_socketMutex);
 
-        if (_sockfd == -1) return;
+        if (_sockfd == -1)
+        {
+            return;
+        }
 
         closeSocket(_sockfd);
         _sockfd = -1;
     }
 
-    ssize_t Socket::send(char* buffer, size_t length)
+    std::ptrdiff_t Socket::send(char* buffer, size_t length)
     {
         int flags = 0;
 #ifdef MSG_NOSIGNAL
         flags = MSG_NOSIGNAL;
 #endif
 
+#ifdef _WIN32
+        return ::send(_sockfd, buffer, static_cast<int>(length), flags);
+#else
         return ::send(_sockfd, buffer, length, flags);
+#endif
     }
 
-    ssize_t Socket::send(const std::string& buffer)
+    std::ptrdiff_t Socket::send(const std::string& buffer)
     {
         return send((char*) &buffer[0], buffer.size());
     }
 
-    ssize_t Socket::recv(void* buffer, size_t length)
+    std::ptrdiff_t Socket::recv(void* buffer, size_t length)
     {
         int flags = 0;
 #ifdef MSG_NOSIGNAL
         flags = MSG_NOSIGNAL;
 #endif
 
+#ifdef _WIN32
+        return ::recv(_sockfd, (char*) buffer, static_cast<int>(length), flags);
+#else
         return ::recv(_sockfd, (char*) buffer, length, flags);
+#endif
     }
 
+    // Darwin TSan can confuse reused per-thread errno storage with shared memory.
+    // These accessors touch only OS thread-local error state; keep callers instrumented.
+#if defined(__APPLE__) && defined(__clang__)
+    __attribute__((no_sanitize("thread")))
+#endif
     int Socket::getErrno()
     {
         int err;
@@ -276,6 +335,20 @@ namespace ix
 #endif
 
         return err;
+    }
+
+#if defined(__APPLE__) && defined(__clang__)
+    __attribute__((no_sanitize("thread")))
+#endif
+    void Socket::setErrno(int err)
+    {
+#ifdef _WIN32
+        // getErrno() reads WSAGetLastError() on Windows, the CRT errno is
+        // invisible to it
+        WSASetLastError(err);
+#else
+        errno = err;
+#endif
     }
 
     bool Socket::isWaitNeeded()
@@ -290,12 +363,22 @@ namespace ix
         return false;
     }
 
-    void Socket::closeSocket(int fd)
+    void Socket::closeSocket(socket_t fd)
     {
 #ifdef _WIN32
         closesocket(fd);
 #else
         ::close(fd);
+#endif
+    }
+
+    bool Socket::setCloseOnExec(socket_t fd)
+    {
+#ifdef _WIN32
+        // Not implemented on Windows.
+        return false;
+#else
+        return ::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 #endif
     }
 
@@ -312,9 +395,12 @@ namespace ix
 
         while (true)
         {
-            if (isCancellationRequested && isCancellationRequested()) return false;
+            if (isCancellationRequested && isCancellationRequested())
+            {
+                return false;
+            }
 
-            ssize_t ret = send((char*) &str[offset], len);
+            std::ptrdiff_t ret = send((char*) &str[offset], len);
 
             // We wrote some bytes, as needed, all good.
             if (ret > 0)
@@ -347,9 +433,12 @@ namespace ix
     {
         while (true)
         {
-            if (isCancellationRequested && isCancellationRequested()) return false;
+            if (isCancellationRequested && isCancellationRequested())
+            {
+                return false;
+            }
 
-            ssize_t ret;
+            std::ptrdiff_t ret;
             ret = recv(buffer, 1);
 
             // We read one byte, as needed, all good.
@@ -415,7 +504,7 @@ namespace ix
             }
 
             size_t size = std::min(readBuffer.size(), length - bytesRead);
-            ssize_t ret = recv((char*) &readBuffer[0], size);
+            std::ptrdiff_t ret = recv((char*) &readBuffer[0], size);
 
             if (ret > 0)
             {
@@ -430,17 +519,21 @@ namespace ix
                 }
                 bytesRead += ret;
             }
-            else if (ret <= 0 && !Socket::isWaitNeeded())
+            // A zero return is EOF; the previous socket error is irrelevant.
+            else if (ret == 0 || !Socket::isWaitNeeded())
             {
                 const std::string errorMsg("Recv Error");
                 return std::make_pair(false, errorMsg);
             }
 
-            if (onProgressCallback) onProgressCallback((int) bytesRead, (int) length);
+            if (onProgressCallback)
+            {
+                onProgressCallback((int) bytesRead, (int) length);
+            }
 
             // Wait with a 1ms timeout until the socket is ready to read.
             // This way we are not busy looping
-            if (isReadyToRead(1) == PollResultType::Error)
+            if (bytesRead != length && isReadyToRead(1) == PollResultType::Error)
             {
                 const std::string errorMsg("Poll Error");
                 return std::make_pair(false, errorMsg);

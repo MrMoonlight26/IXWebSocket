@@ -14,13 +14,13 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/types.h>
+#include <system_error>
 
 // Android needs extra headers for TCP_NODELAY and IPPROTO_TCP
 #ifdef ANDROID
 #include <linux/in.h>
 #include <linux/tcp.h>
 #endif
-#include <ixwebsocket/IXSelectInterruptFactory.h>
 
 namespace ix
 {
@@ -37,7 +37,7 @@ namespace ix
         errMsg = "no error";
 
         socket_t fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd < 0)
+        if (fd == static_cast<socket_t>(-1))
         {
             errMsg = "Cannot create a socket";
             return -1;
@@ -47,11 +47,11 @@ namespace ix
         // block us for too long
         SocketConnect::configure(fd);
 
-        int res = ::connect(fd, address->ai_addr, address->ai_addrlen);
+        int res = ::connect(fd, address->ai_addr, static_cast<int>(address->ai_addrlen));
 
         if (res == -1 && !Socket::isWaitNeeded())
         {
-            errMsg = strerror(Socket::getErrno());
+            errMsg = std::system_category().message(Socket::getErrno());
             Socket::closeSocket(fd);
             return -1;
         }
@@ -67,8 +67,7 @@ namespace ix
 
             int timeoutMs = 10;
             bool readyToRead = false;
-            SelectInterruptPtr selectInterrupt = ix::createSelectInterrupt();
-            PollResultType pollResult = Socket::poll(readyToRead, timeoutMs, fd, selectInterrupt);
+            PollResultType pollResult = Socket::poll(readyToRead, timeoutMs, fd, nullptr);
 
             if (pollResult == PollResultType::Timeout)
             {
@@ -76,18 +75,22 @@ namespace ix
             }
             else if (pollResult == PollResultType::Error)
             {
+                const int error = Socket::getErrno();
                 Socket::closeSocket(fd);
-                errMsg = std::string("Connect error: ") + strerror(Socket::getErrno());
+                errMsg = error ? "Connect error: " + std::system_category().message(error)
+                               : "Connect error: socket did not become writable";
                 return -1;
             }
             else if (pollResult == PollResultType::ReadyForWrite)
             {
-                return fd;
+                return static_cast<int>(fd);
             }
             else
             {
+                const int error = Socket::getErrno();
                 Socket::closeSocket(fd);
-                errMsg = std::string("Connect error: ") + strerror(Socket::getErrno());
+                errMsg = error ? "Connect error: " + std::system_category().message(error)
+                               : "Connect error: socket did not become writable";
                 return -1;
             }
         }
@@ -128,7 +131,7 @@ namespace ix
     }
 
     // FIXME: configure is a terrible name
-    void SocketConnect::configure(int sockfd)
+    void SocketConnect::configure(socket_t sockfd)
     {
         // 1. disable Nagle's algorithm
         int flag = 1;

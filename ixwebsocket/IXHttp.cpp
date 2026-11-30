@@ -138,9 +138,7 @@ namespace ix
                 char* p_end {};
                 errno = 0;
                 long val = std::strtol(p, &p_end, 10);
-                if (p_end == p         // invalid argument
-                    || errno == ERANGE // out of range
-                )
+                if (p[0] < '0' || p[0] > '9' || *p_end != '\0' || errno == ERANGE)
                 {
                     return std::make_tuple(
                         false, "Error parsing HTTP Header 'Content-Length'", httpRequest);
@@ -193,7 +191,9 @@ namespace ix
         return std::make_tuple(true, "", httpRequest);
     }
 
-    bool Http::sendResponse(HttpResponsePtr response, std::unique_ptr<Socket>& socket)
+    bool Http::sendResponse(HttpResponsePtr response,
+                            std::unique_ptr<Socket>& socket,
+                            bool closeConnection)
     {
         // Write the response to the socket
         std::stringstream ss;
@@ -211,8 +211,23 @@ namespace ix
         // Write headers
         ss.str("");
         ss << "Content-Length: " << response->body.size() << "\r\n";
+        if (closeConnection)
+        {
+            ss << "Connection: close\r\n";
+        }
         for (auto&& it : response->headers)
         {
+            // The generated length must match the actual body and appear only once.
+            if (!CaseInsensitiveLess::cmp(it.first, "Content-Length") &&
+                !CaseInsensitiveLess::cmp("Content-Length", it.first))
+            {
+                continue;
+            }
+            if (closeConnection && !CaseInsensitiveLess::cmp(it.first, "Connection") &&
+                !CaseInsensitiveLess::cmp("Connection", it.first))
+            {
+                continue;
+            }
             ss << it.first << ": " << it.second << "\r\n";
         }
         ss << "\r\n";

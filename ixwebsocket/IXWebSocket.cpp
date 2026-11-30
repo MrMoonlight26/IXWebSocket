@@ -7,8 +7,10 @@
 #include "IXWebSocket.h"
 
 #include "IXExponentialBackoff.h"
+#include "IXHttpClient.h"
 #include "IXSetThreadName.h"
 #include "IXUniquePtr.h"
+#include "IXUrlParser.h"
 #include "IXUtf8Validator.h"
 #include "IXWebSocketHandshake.h"
 #include <cassert>
@@ -79,6 +81,12 @@ namespace ix
         _extraHeaders = headers;
     }
 
+    void WebSocket::setDisabledDefaultHeaders(const std::vector<std::string>& headers)
+    {
+        std::lock_guard<std::mutex> lock(_configMutex);
+        _disabledDefaultHeaders = headers;
+    }
+
     const std::string WebSocket::getUrl() const
     {
         std::lock_guard<std::mutex> lock(_configMutex);
@@ -96,6 +104,24 @@ namespace ix
     {
         std::lock_guard<std::mutex> lock(_configMutex);
         _socketTLSOptions = socketTLSOptions;
+    }
+
+    void WebSocket::setMaxMessageSize(uint64_t bytes)
+    {
+        std::lock_guard<std::mutex> lock(_configMutex);
+        _maxMessageSize = bytes;
+    }
+
+    uint64_t WebSocket::getMaxMessageSize() const
+    {
+        std::lock_guard<std::mutex> lock(_configMutex);
+        return _maxMessageSize;
+    }
+
+    void WebSocket::setProxyOptions(const ProxyOptions& proxyOptions)
+    {
+        std::lock_guard<std::mutex> lock(_configMutex);
+        _proxyOptions = proxyOptions;
     }
 
     const WebSocketPerMessageDeflateOptions WebSocket::getPerMessageDeflateOptions() const
@@ -179,21 +205,34 @@ namespace ix
 
     void WebSocket::start()
     {
-        if (_thread.joinable()) return; // we've already been started
+        if (_thread.joinable())
+        {
+            return; // we've already been started
+        }
 
         _thread = std::thread(&WebSocket::run, this);
     }
 
     void WebSocket::stop(uint16_t code, const std::string& reason)
     {
+        const bool isJoinable = _thread.joinable();
+
+        if (isJoinable)
+        {
+            // we need to set _stop before close()
+            // otherwise automatic reconnection might restart the connection before _stop has a
+            // chance to get set this can happen during high CPU load => _thread.join() below blocks
+            // indefinitely
+            _stop = true;
+            _sleepCondition.notify_one();
+        }
+
         close(code, reason);
 
-        if (_thread.joinable())
+        if (isJoinable)
         {
             // wait until working thread will exit
             // it will exit after close operation is finished
-            _stop = true;
-            _sleepCondition.notify_one();
             _thread.join();
             _stop = false;
         }
@@ -201,15 +240,78 @@ namespace ix
 
     WebSocketInitResult WebSocket::connect(int timeoutSecs)
     {
+        return connectImpl(timeoutSecs, nullptr);
+    }
+
+    WebSocketInitResult WebSocket::connect(HttpClient& httpClient, int timeoutSecs)
+    {
+        return connectImpl(timeoutSecs, &httpClient);
+    }
+
+    WebSocketInitResult WebSocket::connectImpl(int timeoutSecs, HttpClient* httpClient)
+    {
+        // Finish any in-flight send before discarding the previous connection's state.
+        std::unique_lock<std::mutex> writeLock(_writeMutex, std::defer_lock);
+        if (httpClient)
+        {
+            if (!writeLock.try_lock() || _thread.joinable() ||
+                getReadyState() != ReadyState::Closed || _stop)
+            {
+                return WebSocketInitResult(
+                    false, 0, "WebSocket must be stopped and closed before an HTTP upgrade");
+            }
+            if (timeoutSecs <= 0 || !isOnMessageCallbackRegistered())
+            {
+                return WebSocketInitResult(
+                    false, 0, "HTTP upgrade requires a callback and a positive timeout");
+            }
+        }
+        else if (!waitForWriteLock(writeLock))
+        {
+            return WebSocketInitResult(false, 0, "Connection cancelled while waiting for a send");
+        }
+        std::unique_ptr<Socket> connectedSocket;
+        WebSocketHttpHeaders headers;
+        std::vector<std::string> disabledDefaultHeaders;
+        std::vector<std::string> subProtocols;
+        std::string url;
         {
             std::lock_guard<std::mutex> lock(_configMutex);
-            _ws.configure(
-                _perMessageDeflateOptions, _socketTLSOptions, _enablePong, _pingIntervalSecs);
+            url = _url;
+            if (httpClient)
+            {
+                std::string protocol, host, path, query;
+                int port;
+                if (!UrlParser::parse(url, protocol, host, path, query, port) ||
+                    (protocol != "ws" && protocol != "wss"))
+                {
+                    return WebSocketInitResult(
+                        false, 0, "HTTP upgrade requires a ws:// or wss:// URL");
+                }
+                std::string httpUrl = url;
+                httpUrl.replace(0, httpUrl.find(':'), protocol == "wss" ? "https" : "http");
+                std::string error;
+                connectedSocket =
+                    httpClient->takeConnection(httpUrl, _socketTLSOptions, _proxyOptions, error);
+                if (!connectedSocket)
+                {
+                    return WebSocketInitResult(false, 0, error);
+                }
+                // Connection-bound authentication must be repeated by the application.
+                _automaticReconnection = false;
+            }
+            _ws.configure(_perMessageDeflateOptions,
+                          _socketTLSOptions,
+                          _enablePong,
+                          _pingIntervalSecs,
+                          _proxyOptions,
+                          _maxMessageSize);
+            headers = _extraHeaders;
+            disabledDefaultHeaders = _disabledDefaultHeaders;
+            subProtocols = _subProtocols;
         }
 
-        WebSocketHttpHeaders headers(_extraHeaders);
         std::string subProtocolsHeader;
-        const auto &subProtocols = getSubProtocols();
         if (!subProtocols.empty())
         {
             //
@@ -219,7 +321,7 @@ namespace ix
             // 'json,msgpack'
             //
             int i = 0;
-            for (const auto & subProtocol : subProtocols)
+            for (const auto& subProtocol : subProtocols)
             {
                 if (i++ != 0)
                 {
@@ -230,7 +332,9 @@ namespace ix
             headers["Sec-WebSocket-Protocol"] = subProtocolsHeader;
         }
 
-        WebSocketInitResult status = _ws.connectToUrl(_url, headers, timeoutSecs);
+        WebSocketInitResult status = _ws.connectToUrl(
+            url, headers, timeoutSecs, disabledDefaultHeaders, std::move(connectedSocket));
+        writeLock.unlock();
         if (!status.success)
         {
             return status;
@@ -256,16 +360,27 @@ namespace ix
     WebSocketInitResult WebSocket::connectToSocket(std::unique_ptr<Socket> socket,
                                                    int timeoutSecs,
                                                    bool enablePerMessageDeflate,
-                                                   HttpRequestPtr request)
+                                                   HttpRequestPtr request,
+                                                   int sendTimeoutSecs)
     {
+        std::unique_lock<std::mutex> writeLock(_writeMutex, std::defer_lock);
+        if (!waitForWriteLock(writeLock))
+        {
+            return WebSocketInitResult(false, 0, "Connection cancelled while waiting for a send");
+        }
         {
             std::lock_guard<std::mutex> lock(_configMutex);
-            _ws.configure(
-                _perMessageDeflateOptions, _socketTLSOptions, _enablePong, _pingIntervalSecs);
+            _ws.configure(_perMessageDeflateOptions,
+                          _socketTLSOptions,
+                          _enablePong,
+                          _pingIntervalSecs,
+                          _proxyOptions,
+                          _maxMessageSize);
         }
 
-        WebSocketInitResult status =
-            _ws.connectToSocket(std::move(socket), timeoutSecs, enablePerMessageDeflate, request);
+        WebSocketInitResult status = _ws.connectToSocket(
+            std::move(socket), timeoutSecs, enablePerMessageDeflate, request, sendTimeoutSecs);
+        writeLock.unlock();
         if (!status.success)
         {
             return status;
@@ -286,6 +401,22 @@ namespace ix
         }
 
         return status;
+    }
+
+    bool WebSocket::waitForWriteLock(std::unique_lock<std::mutex>& lock)
+    {
+        while (!lock.try_lock())
+        {
+            // A progress callback can call stop() while holding _writeMutex. Let the
+            // background thread exit so stop() can join it without waiting for that send.
+            std::unique_lock<std::mutex> sleepLock(_sleepMutex);
+            if (_sleepCondition.wait_for(
+                    sleepLock, std::chrono::milliseconds(10), [this] { return _stop.load(); }))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool WebSocket::isConnected() const
@@ -358,6 +489,7 @@ namespace ix
 
                 connectErr.reason = status.errorStr;
                 connectErr.http_status = status.http_status;
+                connectErr.headers = status.headers;
 
                 _onMessageCallback(ix::make_unique<WebSocketMessage>(WebSocketMessageType::Error,
                                                                      emptyMsg,
@@ -392,7 +524,10 @@ namespace ix
             }
 
             // We can avoid to poll if we want to stop and are not closing
-            if (_stop && !isClosing()) break;
+            if (_stop && !isClosing())
+            {
+                break;
+            }
 
             // 2. Poll to see if there's any new data available
             WebSocketTransport::PollResult pollResult = _ws.poll();
@@ -527,7 +662,10 @@ namespace ix
     {
         // Standard limit ping message size
         constexpr size_t pingMaxPayloadSize = 125;
-        if (text.size() > pingMaxPayloadSize) return WebSocketSendInfo(false);
+        if (text.size() > pingMaxPayloadSize)
+        {
+            return WebSocketSendInfo(false);
+        }
 
         return sendMessage(text, pingType);
     }
@@ -536,7 +674,10 @@ namespace ix
                                              SendMessageKind sendMessageKind,
                                              const OnProgressCallback& onProgressCallback)
     {
-        if (!isConnected()) return WebSocketSendInfo(false);
+        if (!isConnected())
+        {
+            return WebSocketSendInfo(false);
+        }
 
         //
         // It is OK to read and write on the same socket in 2 different threads.

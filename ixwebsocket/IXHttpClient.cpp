@@ -15,9 +15,71 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <random>
 #include <sstream>
-#include <vector>
+#include <utility>
+
+namespace
+{
+    ix::HttpRequestArgsPtr snapshotRequest(const ix::HttpRequestArgs& args)
+    {
+        auto copy = std::make_shared<ix::HttpRequestArgs>();
+        copy->url = args.url;
+        copy->verb = args.verb;
+        copy->extraHeaders = args.extraHeaders;
+        copy->body = args.body;
+        copy->bodySize = args.bodySize;
+        copy->onUploadCallback = args.onUploadCallback;
+        copy->multipartBoundary = args.multipartBoundary;
+        copy->connectTimeout = args.connectTimeout;
+        copy->transferTimeout = args.transferTimeout;
+        copy->followRedirects = args.followRedirects;
+        copy->maxRedirects = args.maxRedirects;
+        copy->verbose = args.verbose;
+        copy->compress = args.compress;
+        copy->compressRequest = args.compressRequest;
+        copy->logger = args.logger;
+        copy->onProgressCallback = args.onProgressCallback;
+        copy->onChunkCallback = args.onChunkCallback;
+        copy->cancel = args.cancel.load();
+        return copy;
+    }
+    bool parseSize(const std::string& text, unsigned base, size_t& value)
+    {
+        if (text.empty())
+        {
+            return false;
+        }
+        value = 0;
+        for (unsigned char c : text)
+        {
+            unsigned digit;
+            if (c >= '0' && c <= '9')
+            {
+                digit = c - '0';
+            }
+            else if (c >= 'a' && c <= 'f')
+            {
+                digit = c - 'a' + 10;
+            }
+            else if (c >= 'A' && c <= 'F')
+            {
+                digit = c - 'A' + 10;
+            }
+            else
+            {
+                return false;
+            }
+            if (digit >= base || value > ((std::numeric_limits<size_t>::max)() - digit) / base)
+            {
+                return false;
+            }
+            value = value * base + digit;
+        }
+        return true;
+    }
+} // namespace
 
 namespace ix
 {
@@ -34,27 +96,79 @@ namespace ix
         , _stop(false)
         , _forceBody(false)
     {
-        if (!_async) return;
+        if (!_async)
+        {
+            return;
+        }
 
         _thread = std::thread(&HttpClient::run, this);
     }
 
     HttpClient::~HttpClient()
     {
-        if (!_thread.joinable()) return;
+        if (!_thread.joinable())
+        {
+            return;
+        }
 
         _stop = true;
         _condition.notify_one();
         _thread.join();
     }
 
+    std::unique_ptr<Socket> HttpClient::takeConnection(const std::string& url,
+                                                       SocketTLSOptions& tlsOptions,
+                                                       ProxyOptions& proxyOptions,
+                                                       std::string& error)
+    {
+        std::unique_lock<std::recursive_mutex> lock(_mutex, std::try_to_lock);
+        if (!lock.owns_lock())
+        {
+            error = "HTTP client is busy";
+            return nullptr;
+        }
+        if (!_socket)
+        {
+            error = "HTTP client has no reusable connection";
+            return nullptr;
+        }
+        if (!UrlParser::isSameOrigin(_connectionUrl, url))
+        {
+            error = "HTTP connection and WebSocket destination must have the same host, port and "
+                    "TLS mode";
+            return nullptr;
+        }
+        char byte;
+        if (_socket->recv(&byte, 1) >= 0 || !Socket::isWaitNeeded())
+        {
+            _socket.reset();
+            error = "HTTP connection is closed or has unexpected pending data";
+            return nullptr;
+        }
+        tlsOptions = _tlsOptions;
+        proxyOptions = _proxyOptions;
+        return std::move(_socket);
+    }
+
     void HttpClient::setTLSOptions(const SocketTLSOptions& tlsOptions)
     {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        _socket.reset();
+        ++_connectionConfigVersion;
         _tlsOptions = tlsOptions;
+    }
+
+    void HttpClient::setProxyOptions(const ProxyOptions& proxyOptions)
+    {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        _socket.reset();
+        ++_connectionConfigVersion;
+        _proxyOptions = proxyOptions;
     }
 
     void HttpClient::setForceBody(bool value)
     {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         _forceBody = value;
     }
 
@@ -71,16 +185,25 @@ namespace ix
     {
         assert(_async && "HttpClient needs its async parameter set to true "
                          "in order to call performRequest");
-        if (!_async) return false;
-
-        // Enqueue the task
+        if (!_async || !args)
         {
-            // acquire lock
-            std::unique_lock<std::mutex> lock(_queueMutex);
+            return false;
+        }
 
-            // add the task
-            _queue.push(std::make_pair(args, onResponseCallback));
-        } // release lock
+        auto snapshot = snapshotRequest(*args);
+
+        {
+            std::lock_guard<std::mutex> lock(_queueMutex);
+
+            // Retain the original arguments only for their shared cancellation flag.
+            _queue.push(
+                [this, args, snapshot, onResponseCallback]
+                {
+                    auto response = requestImpl(
+                        snapshot->url, snapshot->verb, snapshot->body, snapshot, args->cancel, 0);
+                    onResponseCallback(response);
+                });
+        }
 
         // wake up one thread
         _condition.notify_one();
@@ -92,8 +215,7 @@ namespace ix
     {
         while (true)
         {
-            HttpRequestArgsPtr args;
-            OnResponseCallback onResponseCallback;
+            std::function<void()> task;
 
             {
                 std::unique_lock<std::mutex> lock(_queueMutex);
@@ -103,21 +225,26 @@ namespace ix
                     _condition.wait(lock);
                 }
 
-                if (_stop) return;
+                if (_stop)
+                {
+                    return;
+                }
 
-                auto p = _queue.front();
+                task = std::move(_queue.front());
                 _queue.pop();
-
-                args = p.first;
-                onResponseCallback = p.second;
             }
 
-            if (_stop) return;
+            if (_stop)
+            {
+                return;
+            }
 
-            HttpResponsePtr response = request(args->url, args->verb, args->body, args);
-            onResponseCallback(response);
+            task();
 
-            if (_stop) return;
+            if (_stop)
+            {
+                return;
+            }
         }
     }
 
@@ -126,6 +253,17 @@ namespace ix
                                         const std::string& body,
                                         HttpRequestArgsPtr args,
                                         int redirects)
+    {
+        return requestImpl(url, verb, body, args, args->cancel, redirects);
+    }
+
+    HttpResponsePtr HttpClient::requestImpl(const std::string& url,
+                                            const std::string& verb,
+                                            const std::string& body,
+                                            HttpRequestArgsPtr args,
+                                            std::atomic<bool>& cancel,
+                                            int redirects,
+                                            bool allowRetry)
     {
         // We only have one socket connection, so we cannot
         // make multiple requests concurrently.
@@ -137,6 +275,34 @@ namespace ix
         WebSocketHttpHeaders headers;
         std::string payload;
         std::string description;
+
+        const bool streaming = static_cast<bool>(args->onUploadCallback);
+        const bool hasBody = verb == kPost || verb == kPut || verb == kPatch || _forceBody;
+        const auto transfer = args->extraHeaders.find("Transfer-Encoding");
+        std::string coding = transfer == args->extraHeaders.end() ? "" : transfer->second;
+        const auto begin = coding.find_first_not_of(" \t");
+        coding = begin == std::string::npos
+                     ? ""
+                     : coding.substr(begin, coding.find_last_not_of(" \t") - begin + 1);
+        const bool chunked = transfer != args->extraHeaders.end() &&
+                             !CaseInsensitiveLess::cmp(coding, "chunked") &&
+                             !CaseInsensitiveLess::cmp("chunked", coding);
+        if ((transfer != args->extraHeaders.end() &&
+             (!chunked || !hasBody || args->extraHeaders.count("Content-Length") ||
+              args->compressRequest)) ||
+            (streaming && (!hasBody || !body.empty() || args->compressRequest ||
+                           args->extraHeaders.count("Content-Length"))))
+        {
+            return std::make_shared<HttpResponse>(
+                0,
+                "",
+                HttpErrorCode::Invalid,
+                WebSocketHttpHeaders(),
+                "",
+                "Uploads require a body-capable method and unambiguous framing; "
+                "streamed bodies require an empty string body and no compression; "
+                "Transfer-Encoding supports only chunked without Content-Length or compression");
+        }
 
         std::string protocol, host, path, query;
         int port;
@@ -156,11 +322,31 @@ namespace ix
                                                   downloadSize);
         }
 
-        bool tls = protocol == "https";
+        if (cancel || _stop)
+        {
+            return std::make_shared<HttpResponse>(
+                0, "", HttpErrorCode::Cancelled, headers, "", "Request cancelled");
+        }
+        // Move the idle connection out: every error/exception then closes the active
+        // socket automatically. Only a fully consumed response returns it to the cache.
+        auto socket = std::move(_socket);
+        bool reused = socket && UrlParser::isSameOrigin(_connectionUrl, url);
+        if (reused)
+        {
+            // Read through the TLS abstraction, including buffered close notifications.
+            // Unsolicited data is also unsafe to interpret as the next response.
+            char byte;
+            reused = socket->recv(&byte, 1) < 0 && Socket::isWaitNeeded();
+        }
+        const uint64_t configVersion = _connectionConfigVersion;
         std::string errorMsg;
-        _socket = createSocket(tls, -1, errorMsg, _tlsOptions);
+        if (!reused)
+        {
+            socket.reset();
+            socket = createSocket(protocol == "https", -1, errorMsg, _tlsOptions, _proxyOptions);
+        }
 
-        if (!_socket)
+        if (!socket)
         {
             return std::make_shared<HttpResponse>(code,
                                                   description,
@@ -215,7 +401,7 @@ namespace ix
             ss << "Origin: " << protocol << "://" << host << ":" << port << "\r\n";
         }
 
-        if (verb == kPost || verb == kPut || verb == kPatch || _forceBody)
+        if (hasBody)
         {
             // Set request compression header
 #ifdef IXWEBSOCKET_USE_ZLIB
@@ -226,14 +412,19 @@ namespace ix
             }
 #endif
 
-            ss << "Content-Length: " << body.size() << "\r\n";
+            if (!chunked)
+            {
+                ss << "Content-Length: " << (streaming ? args->bodySize : body.size()) << "\r\n";
+            }
 
             // Set default Content-Type if unspecified
             if (args->extraHeaders.find("Content-Type") == args->extraHeaders.end())
             {
                 if (args->multipartBoundary.empty())
                 {
-                    ss << "Content-Type: application/x-www-form-urlencoded"
+                    ss << "Content-Type: "
+                       << (streaming ? "application/octet-stream"
+                                     : "application/x-www-form-urlencoded")
                        << "\r\n";
                 }
                 else
@@ -243,7 +434,10 @@ namespace ix
                 }
             }
             ss << "\r\n";
-            ss << body;
+            if (!streaming && !chunked)
+            {
+                ss << body;
+            }
         }
         else
         {
@@ -252,324 +446,444 @@ namespace ix
 
         std::string req(ss.str());
         std::string errMsg;
+        if (streaming && !chunked &&
+            args->bodySize > (std::numeric_limits<uint64_t>::max)() - req.size())
+        {
+            return std::make_shared<HttpResponse>(
+                0, "", HttpErrorCode::Invalid, WebSocketHttpHeaders(), "", "Upload size overflow");
+        }
 
         // Make a cancellation object dealing with connection timeout
-        auto cancelled = makeCancellationRequestWithTimeout(args->connectTimeout, args->cancel);
+        auto cancelled = makeCancellationRequestWithTimeout(args->connectTimeout, cancel);
 
-        auto isCancellationRequested = [&]() {
-            return cancelled() || _stop;
-        };
+        auto isCancellationRequested = [&]() { return cancelled() || _stop; };
 
-        bool success = _socket->connect(host, port, errMsg, isCancellationRequested);
+        bool success = reused || socket->connect(host, port, errMsg, isCancellationRequested);
         if (!success)
         {
-            auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::CannotConnect;
-            std::stringstream ss;
-            ss << "Cannot connect to url: " << url << " / error : " << errMsg;
+            auto errorCode = cancel ? HttpErrorCode::Cancelled : HttpErrorCode::CannotConnect;
+            std::ostringstream oss;
+            oss << "Cannot connect to url: " << url << " / error : " << errMsg;
             return std::make_shared<HttpResponse>(code,
                                                   description,
                                                   errorCode,
                                                   headers,
                                                   payload,
-                                                  ss.str(),
+                                                  oss.str(),
                                                   uploadSize,
                                                   downloadSize);
         }
 
         // Make a new cancellation object dealing with transfer timeout
-        cancelled = makeCancellationRequestWithTimeout(args->transferTimeout, args->cancel);
+        cancelled = makeCancellationRequestWithTimeout(args->transferTimeout, cancel);
 
         if (args->verbose)
         {
-            std::stringstream ss;
-            ss << "Sending " << verb << " request "
-               << "to " << host << ":" << port << std::endl
-               << "request size: " << req.size() << " bytes" << std::endl
-               << "=============" << std::endl
-               << req << "=============" << std::endl
-               << std::endl;
+            std::ostringstream oss;
+            oss << "Sending " << verb << " request "
+                << "to " << host << ":" << port << std::endl
+                << "request size: " << req.size() << " bytes" << std::endl
+                << "=============" << std::endl
+                << req << "=============" << std::endl
+                << std::endl;
 
-            log(ss.str(), args);
+            log(oss.str(), args);
         }
 
-        if (!_socket->writeBytes(req, isCancellationRequested))
+        // A stale idle connection may fail after the probe. Retry only bodyless safe
+        // methods, once, before receiving any response bytes. Never replay an upload.
+        const bool canRetry =
+            reused && allowRetry && !hasBody && !streaming && (verb == kGet || verb == kHead);
+        const auto retry = [&]()
         {
-            auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::SendError;
-            std::string errorMsg("Cannot send request");
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  errorCode,
-                                                  headers,
-                                                  payload,
-                                                  errorMsg,
-                                                  uploadSize,
-                                                  downloadSize);
+            socket.reset();
+            return requestImpl(url, verb, body, args, cancel, redirects, false);
+        };
+        if (!socket->writeBytes(req, isCancellationRequested))
+        {
+            if (canRetry && !isCancellationRequested())
+            {
+                return retry();
+            }
+            auto errorCode = cancel ? HttpErrorCode::Cancelled : HttpErrorCode::SendError;
+            std::string msg("Cannot send request");
+            return std::make_shared<HttpResponse>(
+                code, description, errorCode, headers, payload, msg, uploadSize, downloadSize);
         }
 
         uploadSize = req.size();
-
-        auto lineResult = _socket->readLine(isCancellationRequested);
-        auto lineValid = lineResult.first;
-        auto line = lineResult.second;
-
-        if (!lineValid)
+        if (streaming || chunked)
         {
-            auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::CannotReadStatusLine;
-            std::string errorMsg("Cannot retrieve status line");
+            auto uploadFailed = [&](const std::string& message)
+            {
+                socket->close();
+                return std::make_shared<HttpResponse>(code,
+                                                      description,
+                                                      cancel ? HttpErrorCode::Cancelled
+                                                             : HttpErrorCode::SendError,
+                                                      headers,
+                                                      payload,
+                                                      message,
+                                                      uploadSize,
+                                                      downloadSize);
+            };
+            // Keep each write small even on platforms where the socket API takes an int.
+            std::string chunk;
+            const size_t capacity = 64 * 1024;
+            uint64_t offset = 0;
+            const uint64_t size = streaming ? args->bodySize : body.size();
+            while (chunked || offset < size)
+            {
+                if (isCancellationRequested())
+                {
+                    return uploadFailed("Upload cancelled or timed out");
+                }
+                const size_t wanted =
+                    chunked && streaming
+                        ? capacity
+                        : static_cast<size_t>((std::min) (uint64_t(capacity), size - offset));
+                chunk.resize(wanted);
+                size_t count;
+                try
+                {
+                    if (streaming)
+                    {
+                        count = args->onUploadCallback(offset, &chunk[0], wanted);
+                    }
+                    else
+                    {
+                        count = wanted;
+                        if (count)
+                        {
+                            std::memcpy(&chunk[0], body.data() + offset, count);
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    return uploadFailed("Upload callback threw an exception");
+                }
+                if (count > wanted || (!count && !chunked))
+                {
+                    return uploadFailed("Upload callback returned an invalid byte count");
+                }
+                if (!count)
+                {
+                    // EOF for a chunked source.
+                    break;
+                }
+                if (count > (std::numeric_limits<uint64_t>::max)() - offset)
+                {
+                    return uploadFailed("Upload size overflow");
+                }
+                chunk.resize(count);
+                if (chunked)
+                {
+                    std::ostringstream header;
+                    header << std::hex << count << "\r\n";
+                    chunk.insert(0, header.str());
+                    chunk += "\r\n";
+                }
+                if (chunk.size() > (std::numeric_limits<uint64_t>::max)() - uploadSize)
+                {
+                    return uploadFailed("Upload size overflow");
+                }
+                if (!socket->writeBytes(chunk, isCancellationRequested))
+                {
+                    return uploadFailed("Cannot send upload body");
+                }
+                offset += count;
+                uploadSize += chunk.size();
+            }
+            if (chunked)
+            {
+                if (uploadSize > (std::numeric_limits<uint64_t>::max)() - 5 ||
+                    !socket->writeBytes("0\r\n\r\n", isCancellationRequested))
+                {
+                    return uploadFailed("Cannot finish chunked upload");
+                }
+                uploadSize += 5;
+            }
+        }
+
+        std::pair<bool, std::string> lineResult;
+        for (unsigned informational = 0;; ++informational)
+        {
+            lineResult = socket->readLine(isCancellationRequested);
+            if (!lineResult.first)
+            {
+                if (canRetry && informational == 0 && lineResult.second.empty() &&
+                    !isCancellationRequested())
+                {
+                    return retry();
+                }
+                const auto error =
+                    cancel ? HttpErrorCode::Cancelled : HttpErrorCode::CannotReadStatusLine;
+                return std::make_shared<HttpResponse>(code,
+                                                      description,
+                                                      error,
+                                                      headers,
+                                                      payload,
+                                                      "Cannot retrieve status line",
+                                                      uploadSize,
+                                                      downloadSize);
+            }
+            if (args->verbose)
+            {
+                log("Status line " + lineResult.second, args);
+            }
+            if (sscanf(lineResult.second.c_str(), "HTTP/1.1 %d", &code) != 1 || code < 100 ||
+                code > 599)
+            {
+                return std::make_shared<HttpResponse>(code,
+                                                      description,
+                                                      HttpErrorCode::MissingStatus,
+                                                      headers,
+                                                      payload,
+                                                      "Cannot parse response code from status line",
+                                                      uploadSize,
+                                                      downloadSize);
+            }
+            auto result = parseHttpHeaders(socket, isCancellationRequested);
+            headers = std::move(result.second);
+            if (!result.first)
+            {
+                const auto error =
+                    cancel ? HttpErrorCode::Cancelled : HttpErrorCode::HeaderParsingError;
+                return std::make_shared<HttpResponse>(code,
+                                                      description,
+                                                      error,
+                                                      headers,
+                                                      payload,
+                                                      "Cannot parse http headers",
+                                                      uploadSize,
+                                                      downloadSize);
+            }
+            if (code >= 200)
+            {
+                break;
+            }
+            if (code == 101 || informational == 15)
+            {
+                return std::make_shared<HttpResponse>(
+                    code,
+                    description,
+                    HttpErrorCode::HeaderParsingError,
+                    headers,
+                    payload,
+                    "Unexpected protocol switch or too many informational responses",
+                    uploadSize,
+                    downloadSize);
+            }
+        }
+
+        const bool followRedirect =
+            args->followRedirects &&
+            (code == 301 || code == 302 || code == 303 || code == 307 || code == 308);
+        const auto locationHeader = headers.find("Location");
+        const bool drainRedirect = followRedirect && locationHeader != headers.end() &&
+                                   UrlParser::isSameOrigin(url, locationHeader->second);
+        size_t contentLength = 0;
+        const auto lengthHeader = headers.find("Content-Length");
+        const bool validLength =
+            lengthHeader == headers.end() || parseSize(lengthHeader->second, 10, contentLength);
+        const bool bodyless = verb == kHead || code == 204 || code == 304;
+        const bool framed =
+            bodyless || headers.count("Transfer-Encoding") || headers.count("Content-Length");
+        // Discard intermediate redirect bodies without buffering or exposing them to callbacks.
+        const OnChunkCallback onChunk =
+            followRedirect ? OnChunkCallback([](const std::string&) { }) : args->onChunkCallback;
+        const OnProgressCallback onProgress =
+            followRedirect ? OnProgressCallback() : args->onProgressCallback;
+
+        auto failure = [&](HttpErrorCode error, const std::string& message)
+        {
+            if (cancel)
+            {
+                error = HttpErrorCode::Cancelled;
+            }
+            return std::make_shared<HttpResponse>(
+                code, description, error, headers, payload, message, uploadSize, downloadSize);
+        };
+
+        // Transfer-Encoding determines framing in preference to Content-Length.
+        if (bodyless || (followRedirect && (!framed || !drainRedirect)))
+        {
+            // Redirects without an explicit length can still be followed on a fresh socket.
+        }
+        else if (headers.find("Transfer-Encoding") != headers.end())
+        {
+            const auto& transferEncoding = headers.at("Transfer-Encoding");
+            if (CaseInsensitiveLess::cmp(transferEncoding, "chunked") ||
+                CaseInsensitiveLess::cmp("chunked", transferEncoding))
+            {
+                return failure(HttpErrorCode::HeaderParsingError, "Unsupported Transfer-Encoding");
+            }
+            while (true)
+            {
+                lineResult = socket->readLine(isCancellationRequested);
+                if (!lineResult.first)
+                {
+                    return failure(HttpErrorCode::ChunkReadError, "Cannot read chunk size");
+                }
+                size_t chunkSize = 0;
+                const auto sizeText =
+                    lineResult.second.substr(0, lineResult.second.find_first_of(";\r\n"));
+                if (!parseSize(sizeText, 16, chunkSize))
+                {
+                    return failure(HttpErrorCode::ChunkReadError, "Invalid chunk size");
+                }
+                if (chunkSize == 0)
+                {
+                    // Trailers are a separate header block; do not overwrite framing headers.
+                    if (!parseHttpHeaders(socket, isCancellationRequested).first)
+                    {
+                        return failure(HttpErrorCode::ChunkReadError, "Invalid chunk trailers");
+                    }
+                    break;
+                }
+                auto chunk =
+                    socket->readBytes(chunkSize, onProgress, onChunk, isCancellationRequested);
+                if (!chunk.first)
+                {
+                    return failure(HttpErrorCode::ChunkReadError, "Cannot read chunk");
+                }
+                lineResult = socket->readLine(isCancellationRequested);
+                if (!lineResult.first || (lineResult.second != "\r\n" && lineResult.second != "\n"))
+                {
+                    return failure(HttpErrorCode::ChunkReadError, "Invalid chunk terminator");
+                }
+                downloadSize += chunkSize;
+                if (!onChunk)
+                {
+                    payload += chunk.second;
+                }
+            }
+        }
+        else if (headers.find("Content-Length") != headers.end())
+        {
+            if (!validLength)
+            {
+                return failure(HttpErrorCode::HeaderParsingError, "Invalid Content-Length");
+            }
+            auto chunk =
+                socket->readBytes(contentLength, onProgress, onChunk, isCancellationRequested);
+            if (!chunk.first)
+            {
+                return failure(HttpErrorCode::ChunkReadError, "Cannot read body");
+            }
+            downloadSize = contentLength;
+            if (!onChunk)
+            {
+                payload = std::move(chunk.second);
+            }
+        }
+        else
+        {
+            return failure(HttpErrorCode::CannotReadBody, "Cannot read http body");
+        }
+
+        // If the content was compressed with gzip, decode it
+        if (!bodyless && !followRedirect && headers["Content-Encoding"] == "gzip")
+        {
+#ifdef IXWEBSOCKET_USE_ZLIB
+            std::string decompressedPayload;
+            if (!gzipDecompress(payload, decompressedPayload))
+            {
+                std::string msg("Error decompressing payload");
+                return std::make_shared<HttpResponse>(code,
+                                                      description,
+                                                      HttpErrorCode::Gzip,
+                                                      headers,
+                                                      payload,
+                                                      msg,
+                                                      uploadSize,
+                                                      downloadSize);
+            }
+            payload = decompressedPayload;
+#else
+            std::string msg("ixwebsocket was not compiled with gzip support on");
             return std::make_shared<HttpResponse>(code,
                                                   description,
-                                                  errorCode,
+                                                  HttpErrorCode::Gzip,
                                                   headers,
                                                   payload,
-                                                  errorMsg,
+                                                  msg,
                                                   uploadSize,
                                                   downloadSize);
+#endif
         }
 
-        if (args->verbose)
+        const bool reusable =
+            framed && validLength &&
+            !hasHttpHeaderToken(args->extraHeaders, "Connection", "close") &&
+            !hasHttpHeaderToken(headers, "Connection", "close") &&
+            (!args->extraHeaders.count("Transfer-Encoding") || chunked) &&
+            !(hasBody && args->extraHeaders.count("Content-Length")) &&
+            !(headers.count("Transfer-Encoding") && headers.count("Content-Length")) &&
+            !(code == 204 &&
+              (headers.count("Content-Length") || headers.count("Transfer-Encoding"))) &&
+            !(verb == "CONNECT" && code >= 200 && code < 300);
+        if (reusable && (!followRedirect || drainRedirect) && !isCancellationRequested() &&
+            configVersion == _connectionConfigVersion)
         {
-            std::stringstream ss;
-            ss << "Status line " << line;
-            log(ss.str(), args);
+            _socket = std::move(socket);
+            _connectionUrl = url;
         }
+        // Close non-reusable redirect connections before opening the next one.
+        socket.reset();
 
-        if (sscanf(line.c_str(), "HTTP/1.1 %d", &code) != 1)
-        {
-            std::string errorMsg("Cannot parse response code from status line");
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  HttpErrorCode::MissingStatus,
-                                                  headers,
-                                                  payload,
-                                                  errorMsg,
-                                                  uploadSize,
-                                                  downloadSize);
-        }
-
-        auto result = parseHttpHeaders(_socket, isCancellationRequested);
-        auto headersValid = result.first;
-        headers = result.second;
-
-        if (!headersValid)
-        {
-            auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::HeaderParsingError;
-            std::string errorMsg("Cannot parse http headers");
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  errorCode,
-                                                  headers,
-                                                  payload,
-                                                  errorMsg,
-                                                  uploadSize,
-                                                  downloadSize);
-        }
-
-        // Redirect ?
-        if ((code >= 301 && code <= 308) && args->followRedirects)
+        if (followRedirect)
         {
             if (headers.find("Location") == headers.end())
             {
-                std::string errorMsg("Missing location header for redirect");
+                std::string msg("Missing location header for redirect");
                 return std::make_shared<HttpResponse>(code,
                                                       description,
                                                       HttpErrorCode::MissingLocation,
                                                       headers,
                                                       payload,
-                                                      errorMsg,
+                                                      msg,
                                                       uploadSize,
                                                       downloadSize);
             }
 
             if (redirects >= args->maxRedirects)
             {
-                std::stringstream ss;
-                ss << "Too many redirects: " << redirects;
+                std::ostringstream oss;
+                oss << "Too many redirects: " << redirects;
                 return std::make_shared<HttpResponse>(code,
                                                       description,
                                                       HttpErrorCode::TooManyRedirects,
                                                       headers,
                                                       payload,
-                                                      ss.str(),
+                                                      oss.str(),
                                                       uploadSize,
                                                       downloadSize);
             }
 
-            // Recurse
-            std::string location = headers["Location"];
-            return request(location, verb, body, args, redirects + 1);
-        }
-
-        if (verb == "HEAD")
-        {
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  HttpErrorCode::Ok,
-                                                  headers,
-                                                  payload,
-                                                  std::string(),
-                                                  uploadSize,
-                                                  downloadSize);
-        }
-
-        // Parse response:
-        if (headers.find("Content-Length") != headers.end())
-        {
-            ssize_t contentLength = -1;
-            ss.str("");
-            ss << headers["Content-Length"];
-            ss >> contentLength;
-
-            auto chunkResult = _socket->readBytes(contentLength,
-                                                  args->onProgressCallback,
-                                                  args->onChunkCallback,
-                                                  isCancellationRequested);
-            if (!chunkResult.first)
+            const std::string& location = headers.at("Location");
+            auto redirected = snapshotRequest(*args);
+            // Credentials are scoped to the same scheme, host and port.
+            if (!UrlParser::isSameOrigin(url, location))
             {
-                auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::ChunkReadError;
-                errorMsg = "Cannot read chunk";
-                return std::make_shared<HttpResponse>(code,
-                                                      description,
-                                                      errorCode,
-                                                      headers,
-                                                      payload,
-                                                      errorMsg,
-                                                      uploadSize,
-                                                      downloadSize);
+                redirected->extraHeaders.erase("Authorization");
+                redirected->extraHeaders.erase("Cookie");
             }
-
-            if (!args->onChunkCallback)
+            if (code == 303 && verb != kHead)
             {
-                payload.reserve(contentLength);
-                payload += chunkResult.second;
+                redirected->extraHeaders.erase("Content-Length");
+                redirected->extraHeaders.erase("Transfer-Encoding");
+                redirected->extraHeaders.erase("Content-Type");
+                redirected->extraHeaders.erase("Content-Encoding");
+                redirected->multipartBoundary.clear();
+                redirected->compressRequest = false;
+                redirected->onUploadCallback = nullptr;
+                redirected->bodySize = 0;
+                return requestImpl(
+                    location, kGet, std::string(), redirected, cancel, redirects + 1);
             }
-        }
-        else if (headers.find("Transfer-Encoding") != headers.end() &&
-                 headers["Transfer-Encoding"] == "chunked")
-        {
-            std::stringstream ss;
-
-            while (true)
-            {
-                auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::ChunkReadError;
-                lineResult = _socket->readLine(isCancellationRequested);
-                line = lineResult.second;
-
-                if (!lineResult.first)
-                {
-                    return std::make_shared<HttpResponse>(code,
-                                                          description,
-                                                          errorCode,
-                                                          headers,
-                                                          payload,
-                                                          errorMsg,
-                                                          uploadSize,
-                                                          downloadSize);
-                }
-
-                uint64_t chunkSize;
-                ss.str("");
-                ss << std::hex << line;
-                ss >> chunkSize;
-
-                if (args->verbose)
-                {
-                    std::stringstream oss;
-                    oss << "Reading " << chunkSize << " bytes" << std::endl;
-                    log(oss.str(), args);
-                }
-
-                // Read a chunk
-                auto chunkResult = _socket->readBytes((size_t) chunkSize,
-                                                      args->onProgressCallback,
-                                                      args->onChunkCallback,
-                                                      isCancellationRequested);
-                if (!chunkResult.first)
-                {
-                    auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::ChunkReadError;
-                    errorMsg = "Cannot read chunk";
-                    return std::make_shared<HttpResponse>(code,
-                                                          description,
-                                                          errorCode,
-                                                          headers,
-                                                          payload,
-                                                          errorMsg,
-                                                          uploadSize,
-                                                          downloadSize);
-                }
-
-                if (!args->onChunkCallback)
-                {
-                    payload.reserve(payload.size() + (size_t) chunkSize);
-                    payload += chunkResult.second;
-                }
-
-                // Read the line that terminates the chunk (\r\n)
-                lineResult = _socket->readLine(isCancellationRequested);
-
-                if (!lineResult.first)
-                {
-                    auto errorCode = args->cancel ? HttpErrorCode::Cancelled : HttpErrorCode::ChunkReadError;
-                    return std::make_shared<HttpResponse>(code,
-                                                          description,
-                                                          errorCode,
-                                                          headers,
-                                                          payload,
-                                                          errorMsg,
-                                                          uploadSize,
-                                                          downloadSize);
-                }
-
-                if (chunkSize == 0) break;
-            }
-        }
-        else if (code == 204)
-        {
-            ; // 204 is NoContent response code
-        }
-        else
-        {
-            std::string errorMsg("Cannot read http body");
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  HttpErrorCode::CannotReadBody,
-                                                  headers,
-                                                  payload,
-                                                  errorMsg,
-                                                  uploadSize,
-                                                  downloadSize);
-        }
-
-        downloadSize = payload.size();
-
-        // If the content was compressed with gzip, decode it
-        if (headers["Content-Encoding"] == "gzip")
-        {
-#ifdef IXWEBSOCKET_USE_ZLIB
-            std::string decompressedPayload;
-            if (!gzipDecompress(payload, decompressedPayload))
-            {
-                std::string errorMsg("Error decompressing payload");
-                return std::make_shared<HttpResponse>(code,
-                                                      description,
-                                                      HttpErrorCode::Gzip,
-                                                      headers,
-                                                      payload,
-                                                      errorMsg,
-                                                      uploadSize,
-                                                      downloadSize);
-            }
-            payload = decompressedPayload;
-#else
-            std::string errorMsg("ixwebsocket was not compiled with gzip support on");
-            return std::make_shared<HttpResponse>(code,
-                                                  description,
-                                                  HttpErrorCode::Gzip,
-                                                  headers,
-                                                  payload,
-                                                  errorMsg,
-                                                  uploadSize,
-                                                  downloadSize);
-#endif
+            return requestImpl(location, verb, body, redirected, cancel, redirects + 1);
         }
 
         return std::make_shared<HttpResponse>(code,
@@ -683,7 +997,8 @@ namespace ix
             std::string::value_type c = (*i);
 
             // Keep alphanumeric and other accepted characters intact
-            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == '~')
             {
                 escaped << c;
                 continue;
@@ -775,8 +1090,7 @@ namespace ix
     {
         std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
 
-        static std::random_device rd;
-        static std::mt19937 generator(rd());
+        static thread_local std::mt19937 generator(std::random_device {}());
 
         std::shuffle(str.begin(), str.end(), generator);
 

@@ -10,9 +10,11 @@
 #pragma once
 
 #include "IXProgressCallback.h"
+#include "IXProxyOptions.h"
 #include "IXSocketTLSOptions.h"
 #include "IXWebSocketCloseConstants.h"
 #include "IXWebSocketErrorInfo.h"
+#include "IXWebSocketExport.h"
 #include "IXWebSocketHttpHeaders.h"
 #include "IXWebSocketMessage.h"
 #include "IXWebSocketPerMessageDeflateOptions.h"
@@ -25,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ix
 {
@@ -41,6 +44,8 @@ namespace ix
 
     using OnTrafficTrackerCallback = std::function<void(size_t size, bool incoming)>;
 
+    class HttpClient;
+
     class WebSocket
     {
     public:
@@ -51,9 +56,16 @@ namespace ix
 
         // send extra headers in client handshake request
         void setExtraHeaders(const WebSocketHttpHeaders& headers);
+        // Suppress generated User-Agent/Origin headers; explicit extra headers still win.
+        void setDisabledDefaultHeaders(const std::vector<std::string>& headers);
         void setPerMessageDeflateOptions(
             const WebSocketPerMessageDeflateOptions& perMessageDeflateOptions);
         void setTLSOptions(const SocketTLSOptions& socketTLSOptions);
+        // Incoming payload bytes, before and after decompression. 0 means unlimited.
+        // Configure before connecting; applies to subsequent connections.
+        void setMaxMessageSize(uint64_t bytes);
+        uint64_t getMaxMessageSize() const;
+        void setProxyOptions(const ProxyOptions& proxyOptions);
         void setPingMessage(const std::string& sendMessage,
                             SendMessageKind pingType = SendMessageKind::Ping);
         void setPingInterval(int pingIntervalSecs);
@@ -73,6 +85,9 @@ namespace ix
 
         // Run in blocking mode, by connecting first manually, and then calling run.
         WebSocketInitResult connect(int timeoutSecs);
+        // Upgrade a matching idle HTTP connection, preserving TCP/TLS state.
+        // Requires a stopped, closed WebSocket with a callback. Disables automatic reconnection.
+        WebSocketInitResult connect(HttpClient& httpClient, int timeoutSecs);
         void run();
 
         // send is in text mode by default
@@ -91,7 +106,8 @@ namespace ix
                                        const OnProgressCallback& onProgressCallback = nullptr);
         WebSocketSendInfo sendText(const std::string& text,
                                    const OnProgressCallback& onProgressCallback = nullptr);
-        WebSocketSendInfo ping(const std::string& text,SendMessageKind pingType = SendMessageKind::Ping);
+        WebSocketSendInfo ping(const std::string& text,
+                               SendMessageKind pingType = SendMessageKind::Ping);
 
         void close(uint16_t code = WebSocketCloseConstants::kNormalClosureCode,
                    const std::string& reason = WebSocketCloseConstants::kNormalClosureMessage);
@@ -122,6 +138,7 @@ namespace ix
         void setAutoThreadName(bool enabled);
 
     private:
+        WebSocketInitResult connectImpl(int timeoutSecs, HttpClient* httpClient);
         WebSocketSendInfo sendMessage(const IXWebSocketSendData& message,
                                       SendMessageKind sendMessageKind,
                                       const OnProgressCallback& callback = nullptr);
@@ -129,22 +146,26 @@ namespace ix
         bool isConnected() const;
         bool isClosing() const;
         void checkConnection(bool firstConnectionAttempt);
+        bool waitForWriteLock(std::unique_lock<std::mutex>& lock);
         static void invokeTrafficTrackerCallback(size_t size, bool incoming);
 
         // Server
         WebSocketInitResult connectToSocket(std::unique_ptr<Socket>,
                                             int timeoutSecs,
                                             bool enablePerMessageDeflate,
-                                            HttpRequestPtr request = nullptr);
+                                            HttpRequestPtr request = nullptr,
+                                            int sendTimeoutSecs = -1);
 
         WebSocketTransport _ws;
 
         std::string _url;
         WebSocketHttpHeaders _extraHeaders;
+        std::vector<std::string> _disabledDefaultHeaders;
 
         WebSocketPerMessageDeflateOptions _perMessageDeflateOptions;
 
         SocketTLSOptions _socketTLSOptions;
+        ProxyOptions _proxyOptions;
 
         mutable std::mutex _configMutex; // protect all config variables access
 
@@ -157,8 +178,8 @@ namespace ix
 
         // Automatic reconnection
         std::atomic<bool> _automaticReconnection;
-        static const uint32_t kDefaultMaxWaitBetweenReconnectionRetries;
-        static const uint32_t kDefaultMinWaitBetweenReconnectionRetries;
+        IXWEBSOCKET_EXPORT static const uint32_t kDefaultMaxWaitBetweenReconnectionRetries;
+        IXWEBSOCKET_EXPORT static const uint32_t kDefaultMinWaitBetweenReconnectionRetries;
         uint32_t _maxWaitBetweenReconnectionRetries;
         uint32_t _minWaitBetweenReconnectionRetries;
 
@@ -167,19 +188,20 @@ namespace ix
         std::condition_variable _sleepCondition;
 
         std::atomic<int> _handshakeTimeoutSecs;
-        static const int kDefaultHandShakeTimeoutSecs;
+        uint64_t _maxMessageSize = 0;
+        IXWEBSOCKET_EXPORT static const int kDefaultHandShakeTimeoutSecs;
 
         // enable or disable PONG frame response to received PING frame
         bool _enablePong;
-        static const bool kDefaultEnablePong;
+        IXWEBSOCKET_EXPORT static const bool kDefaultEnablePong;
 
         // Optional ping and pong timeout
         int _pingIntervalSecs;
         int _pingTimeoutSecs;
         std::string _pingMessage;
         SendMessageKind _pingType;
-        static const int kDefaultPingIntervalSecs;
-        static const int kDefaultPingTimeoutSecs;
+        IXWEBSOCKET_EXPORT static const int kDefaultPingIntervalSecs;
+        IXWEBSOCKET_EXPORT static const int kDefaultPingTimeoutSecs;
 
         // Subprotocols
         std::vector<std::string> _subProtocols;

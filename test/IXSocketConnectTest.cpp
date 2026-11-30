@@ -5,11 +5,21 @@
  */
 
 #include "IXTest.h"
-#include "catch.hpp"
+#include <catch_amalgamated.hpp>
 #include <iostream>
 #include <ixwebsocket/IXSocketConnect.h>
 
 using namespace ix;
+
+TEST_CASE("Write polling reports invalid socket errors", "[net][connect]")
+{
+    const auto fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd != static_cast<socket_t>(-1));
+    Socket::closeSocket(fd);
+    Socket::setErrno(0);
+    CHECK(Socket::poll(false, 0, fd, nullptr) == PollResultType::Error);
+    CHECK(Socket::getErrno() != 0);
+}
 
 
 TEST_CASE("socket_connect", "[net]")
@@ -29,7 +39,8 @@ TEST_CASE("socket_connect", "[net]")
     SECTION("Test connecting to a non-existing hostname")
     {
         std::string errMsg;
-        std::string hostname("12313lhjlkjhopiupoijlkasdckljqwehrlkqjwehraospidcuaposidcasdc");
+        // Use a reserved name and a trailing dot to avoid DNS search-domain expansion.
+        std::string hostname("ixwebsocket-test.invalid.");
         int fd = SocketConnect::connect(hostname, 80, errMsg, [] { return false; });
         std::cerr << "Error message: " << errMsg << std::endl;
         REQUIRE(fd == -1);

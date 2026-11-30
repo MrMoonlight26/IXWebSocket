@@ -18,18 +18,24 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
-#include <ws2tcpip.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <winsock2.h>
+
 #include <basetsd.h>
+#include <cerrno>
 #include <io.h>
 #include <ws2def.h>
-#include <cerrno>
+#include <ws2tcpip.h>
 
 #undef EWOULDBLOCK
 #undef EAGAIN
 #undef EINPROGRESS
 #undef EBADF
 #undef EINVAL
+#undef ECONNRESET
 
 // map to WSA error codes
 #define EWOULDBLOCK WSAEWOULDBLOCK
@@ -37,6 +43,7 @@
 #define EINPROGRESS WSAEINPROGRESS
 #define EBADF WSAEBADF
 #define EINVAL WSAEINVAL
+#define ECONNRESET WSAECONNRESET
 
 // Define our own poll on Windows, as a wrapper on top of select
 typedef unsigned long int nfds_t;
@@ -82,6 +89,7 @@ namespace ix
 #endif
 
     bool initNetSystem();
+    // Also releases process-global TLS (PSA) state; call only after all sockets are closed.
     bool uninitNetSystem();
 
     int poll(struct pollfd* fds, nfds_t nfds, int timeout, void** event);

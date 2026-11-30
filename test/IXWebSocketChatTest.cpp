@@ -10,8 +10,8 @@
 //
 
 #include "IXTest.h"
-#include "catch.hpp"
-#include "msgpack11.hpp"
+#include <catch_amalgamated.hpp>
+#include <common/IXPdu.h>
 #include <iostream>
 #include <ixwebsocket/IXWebSocket.h>
 #include <ixwebsocket/IXWebSocketServer.h>
@@ -19,7 +19,6 @@
 #include <sstream>
 #include <vector>
 
-using msgpack11::MsgPack;
 using namespace ix;
 
 namespace
@@ -104,86 +103,88 @@ namespace
         std::stringstream ss;
         log(std::string("Connecting to url: ") + url);
 
-        _webSocket.setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
-            std::stringstream ss;
-            if (msg->type == ix::WebSocketMessageType::Open)
+        _webSocket.setOnMessageCallback(
+            [this](const ix::WebSocketMessagePtr& msg)
             {
-                ss << "cmd_websocket_chat: user " << _user << " Connected !";
-                log(ss.str());
-            }
-            else if (msg->type == ix::WebSocketMessageType::Close)
-            {
-                ss << "cmd_websocket_chat: user " << _user << " disconnected !";
-                log(ss.str());
-            }
-            else if (msg->type == ix::WebSocketMessageType::Message)
-            {
-                auto result = decodeMessage(msg->str);
-
-                // Our "chat" / "broacast" node.js server does not send us
-                // the messages we send, so we don't need to have a msg_user != user
-                // as we do for the satori chat example.
-
-                // store text
-                appendMessage(result.second);
-
-                std::string payload = result.second;
-                if (payload.size() > 2000)
+                std::stringstream ss;
+                if (msg->type == ix::WebSocketMessageType::Open)
                 {
-                    payload = "<message too large>";
+                    ss << "cmd_websocket_chat: user " << _user << " Connected !";
+                    log(ss.str());
                 }
+                else if (msg->type == ix::WebSocketMessageType::Close)
+                {
+                    ss << "cmd_websocket_chat: user " << _user << " disconnected !";
+                    log(ss.str());
+                }
+                else if (msg->type == ix::WebSocketMessageType::Message)
+                {
+                    auto result = decodeMessage(msg->str);
 
-                ss << std::endl << result.first << " > " << payload << std::endl << _user << " > ";
-                log(ss.str());
-            }
-            else if (msg->type == ix::WebSocketMessageType::Error)
-            {
-                ss << "cmd_websocket_chat: Error ! " << msg->errorInfo.reason;
-                log(ss.str());
-            }
-            else if (msg->type == ix::WebSocketMessageType::Ping)
-            {
-                log("cmd_websocket_chat: received ping message");
-            }
-            else if (msg->type == ix::WebSocketMessageType::Pong)
-            {
-                log("cmd_websocket_chat: received pong message");
-            }
-            else if (msg->type == ix::WebSocketMessageType::Fragment)
-            {
-                log("cmd_websocket_chat: received message fragment");
-            }
-            else
-            {
-                ss << "Unexpected ix::WebSocketMessageType";
-                log(ss.str());
-            }
-        });
+                    // Our "chat" / "broacast" node.js server does not send us
+                    // the messages we send, so we don't need to have a msg_user != user
+                    // as we do for the satori chat example.
+
+                    // store text
+                    appendMessage(result.second);
+
+                    std::string payload = result.second;
+                    if (payload.size() > 2000)
+                    {
+                        payload = "<message too large>";
+                    }
+
+                    ss << std::endl
+                       << result.first << " > " << payload << std::endl
+                       << _user << " > ";
+                    log(ss.str());
+                }
+                else if (msg->type == ix::WebSocketMessageType::Error)
+                {
+                    ss << "cmd_websocket_chat: Error ! " << msg->errorInfo.reason;
+                    log(ss.str());
+                }
+                else if (msg->type == ix::WebSocketMessageType::Ping)
+                {
+                    log("cmd_websocket_chat: received ping message");
+                }
+                else if (msg->type == ix::WebSocketMessageType::Pong)
+                {
+                    log("cmd_websocket_chat: received pong message");
+                }
+                else if (msg->type == ix::WebSocketMessageType::Fragment)
+                {
+                    log("cmd_websocket_chat: received message fragment");
+                }
+                else
+                {
+                    ss << "Unexpected ix::WebSocketMessageType";
+                    log(ss.str());
+                }
+            });
 
         _webSocket.start();
     }
 
     std::pair<std::string, std::string> WebSocketChat::decodeMessage(const std::string& str)
     {
-        std::string errMsg;
-        MsgPack msg = MsgPack::parse(str, errMsg);
+        Pdu pdu;
+        if (!parsePdu(str, pdu))
+        {
+            return std::pair<std::string, std::string>(std::string(), std::string());
+        }
 
-        std::string msg_user = msg["user"].string_value();
-        std::string msg_text = msg["text"].string_value();
-
-        return std::pair<std::string, std::string>(msg_user, msg_text);
+        return std::pair<std::string, std::string>(getPduField(pdu, "user"),
+                                                   getPduField(pdu, "text"));
     }
 
     std::string WebSocketChat::encodeMessage(const std::string& text)
     {
-        std::map<MsgPack, MsgPack> obj;
-        obj["user"] = _user;
-        obj["text"] = text;
+        Pdu pdu;
+        pdu["user"] = _user;
+        pdu["text"] = text;
 
-        MsgPack msg(obj);
-
-        std::string output = msg.dump();
-        return output;
+        return serializePdu(pdu);
     }
 
     void WebSocketChat::sendMessage(const std::string& text)
@@ -196,7 +197,8 @@ namespace
         server.setOnClientMessageCallback(
             [&server](std::shared_ptr<ConnectionState> connectionState,
                       WebSocket& webSocket,
-                      const ix::WebSocketMessagePtr& msg) {
+                      const ix::WebSocketMessagePtr& msg)
+            {
                 auto remoteIp = connectionState->getRemoteIp();
                 if (msg->type == ix::WebSocketMessageType::Open)
                 {
@@ -258,7 +260,10 @@ TEST_CASE("Websocket_chat", "[websocket_chat]")
         // Wait for all chat instance to be ready
         while (true)
         {
-            if (chatA.isReady() && chatB.isReady()) break;
+            if (chatA.isReady() && chatB.isReady())
+            {
+                break;
+            }
             ix::msleep(10);
         }
 

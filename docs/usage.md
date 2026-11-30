@@ -4,7 +4,7 @@ The [*ws*](https://github.com/machinezone/IXWebSocket/tree/master/ws) folder cou
 
 ## Windows note
 
-To use the network system on Windows, you need to initialize it once with *WSAStartup()* and clean it up with *WSACleanup()*. We have helpers for that which you can use, see below. This init would typically take place in your main function.
+To use the network system on Windows, you need to initialize it once with *WSAStartup()* and clean it up with *WSACleanup()*. We have helpers for that which you can use, see below. This init would typically take place in your main function. On every platform, *ix::uninitNetSystem()* also releases process-global TLS state (mbedTLS PSA crypto, with mbedTLS >= 3.6), so call it only after all sockets are closed.
 
 ```cpp
 #include <ixwebsocket/IXNetSystem.h>
@@ -79,7 +79,7 @@ Here is an example code snippet copied from the ws send sub-command. Each fragme
 ```
 auto result =
     _webSocket.sendBinary(serializedMsg, [this, throttle](int current, int total) -> bool {
-        spdlog::info("ws_send: Step {} out of {}", current + 1, total);
+        ix::logInfo("ws_send: Step {} out of {}", current + 1, total);
 
         if (throttle)
         {
@@ -101,6 +101,35 @@ auto result = webSocket.sendBinary(data);
 
 const char* text = "Hello World!";
 result = webSocket.sendUtf8Text(IXWebSocketSendData(text, strlen(text)));
+```
+
+### Incoming message size limit
+
+Incoming messages are unlimited by default. Set a limit in bytes before connecting
+or starting the server:
+
+```cpp
+webSocket.setMaxMessageSize(1024 * 1024); // Client: 1 MiB per incoming message.
+server.setMaxMessageSize(1024 * 1024);    // Server: default for new connections.
+```
+
+`getMaxMessageSize()` returns the configured limit; `setMaxMessageSize(0)` restores
+unlimited messages. Client settings apply on the next connection, including
+reconnections. Server settings also apply to WebSocket upgrades through `HttpServer`.
+
+The limit covers the combined payload of all fragments, both before and after
+per-message decompression. Control frames do not count toward the limit. Oversized
+messages close the connection with code **1009** (Message Too Big), without
+delivering that message. Frame lengths are checked before buffering their payload;
+decompression stops before appending output beyond the limit.
+
+This is a per-message limit, rather than a total process memory budget. Choose it
+alongside your connection limit and application buffering requirements.
+
+The echo server exposes the same setting:
+
+```sh
+ws echo_server --port 8080 --max-message-size 1048576
 ```
 
 ### ReadyState
@@ -147,6 +176,8 @@ webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg)
 
 A message will be fired when there is an error with the connection. The message type will be `ix::WebSocketMessageType::Error`. Multiple fields will be available on the event to describe the error.
 
+When a server rejects the WebSocket handshake, `msg->errorInfo.headers` contains the HTTP response headers, such as `Retry-After` or custom authentication headers. Header names are case insensitive. Errors without response headers leave this map empty.
+
 ```cpp
 webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg)
     {
@@ -165,8 +196,59 @@ webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg)
 
 ### start, stop
 
-1. `websocket.start()` connect to the remote server and starts the message receiving background thread.
-2. `websocket.stop()` disconnect from the remote server and closes the background thread.
+1. `websocket.start()` starts a background thread that connects to the remote server and processes incoming events.
+2. `websocket.stop()` requests closure and waits for that background thread to exit.
+
+For parallel connections, configure a separate `ix::WebSocket` for each URL and
+call `start()` on each instance. Each connection attempt runs on its own background
+thread, so starting another client does not wait for the first handshake.
+`connect()` is the synchronous connection API.
+
+### Threading and callbacks
+
+`setOnMessageCallback()` handles Open, Message, Close, Error, Ping, Pong, and Fragment
+events. Callbacks execute inline on the thread processing the connection; they are
+not dispatched to an application event loop or the main thread.
+
+| Connection mode | Thread executing event callbacks |
+| --- | --- |
+| Client using `start()` | The client's background connection thread, including connection attempts and automatic reconnections. |
+| Client calling `connect()` explicitly | A successful connection invokes Open on the thread calling `connect()`. A failed connection is returned as a `WebSocketInitResult`. |
+| Client calling `run()` explicitly | The thread calling `run()` processes subsequent events. Call `connect()` first, and do not combine this mode with `start()`. |
+| `WebSocketServer` | Each connection has its own worker thread. The connection setup callback and that connection's event callbacks run on this thread. Different connections can invoke application callbacks concurrently. |
+
+For a connection owned by `start()` or `WebSocketServer`, message events and the
+terminal Close notification are processed on its connection thread. A fatal socket
+write failure makes `send()` return an unsuccessful `WebSocketSendInfo` and request
+closure without invoking the message handler on the sending thread. The connection
+thread finishes any active message callback before delivering Close. Sending on an already closed
+connection also returns failure.
+
+Other callbacks have different execution contexts:
+
+| Callback | Execution thread |
+| --- | --- |
+| Progress callback passed to `send()` | The thread calling `send()`, during the send operation. |
+| Traffic tracker registered with `setTrafficTrackerCallback()` | The sending thread for outgoing traffic and the connection thread for incoming traffic. This callback is shared across WebSocket instances and can be called concurrently. |
+
+Keep event handlers short: a slow handler delays incoming messages, heartbeats,
+and close processing for that connection. To update a UI or perform lengthy work,
+copy the required data into an application queue and process it on the appropriate
+thread. Protect application state shared between callbacks and other threads.
+
+Register callbacks before starting the connection and leave them installed until
+processing has stopped. Do not replace a callback concurrently with its execution.
+Use only one owner to manage `start()`, `stop()`, and destruction; do not invoke
+these lifecycle operations concurrently.
+
+To disconnect from inside a message callback, call `close()`. Do not call `stop()`
+or destroy the WebSocket there: `stop()` joins the background thread created by
+`start()`, and server workers must return from their callbacks to finish shutdown.
+Call `stop()` from an owning application thread, and keep the WebSocket and any
+objects captured by its callbacks alive until processing has finished. Do not hold
+an application mutex across `stop()` if a callback needs that mutex, because
+`stop()` waits for the callback's thread to finish. Similarly, stop a server from
+outside its connection callbacks.
 
 ### Configuring the remote url
 
@@ -218,6 +300,24 @@ WebSocketHttpHeaders headers;
 headers["foo"] = "bar";
 webSocket.setExtraHeaders(headers);
 ```
+
+To omit automatically generated `User-Agent` or `Origin` headers, set their names
+explicitly:
+
+```cpp
+webSocket.setDisabledDefaultHeaders({"User-Agent", "Origin"});
+```
+
+Names are case-insensitive. Only these optional defaults can be disabled; required
+handshake headers and other names are unaffected. Headers supplied through
+`setExtraHeaders()` always take precedence and are sent even when their values
+are empty. Pass an empty list to restore the defaults:
+
+```cpp
+webSocket.setDisabledDefaultHeaders({});
+```
+
+Changes apply to subsequent connections, including automatic reconnections.
 
 ### Subprotocols
 
@@ -291,9 +391,54 @@ setHandshakeTimeout(handshakeTimeoutSecs);
 
 ## WebSocket server API
 
-### Legacy api
+TLS handshakes run in individual connection workers, so an idle peer does not block other clients from connecting. Server TLS handshakes have a 10-second timeout and are cancelled when the server stops. The maximum connection limit includes clients whose TLS handshake is still pending.
 
-This api was actually changed to take a weak_ptr<WebSocket> as the first argument to setOnConnectionCallback ; previously it would take a shared_ptr<WebSocket> which was creating cycles and then memory leaks problems.
+### Configuring a server address after construction
+
+`WebSocketServer` and `HttpServer` also accept `setHost()` and `setPort()` before
+`listen()`. Construction does not bind a socket. Existing constructor arguments
+continue to work.
+
+```cpp
+ix::HttpServer server;
+server.setHost("0.0.0.0");
+for (int port = 8080; port <= 8100; ++port)
+{
+    server.setPort(port);
+    auto result = server.listen();
+    if (result.first)
+    {
+        server.start();
+        break;
+    }
+}
+```
+
+A failed `listen()` leaves the instance available for another attempt. Once it
+succeeds, the setters and a second `listen()` return failure without changing the
+listener. Call `stop()` before reconfiguring and listening again. Invoke these
+configuration and lifecycle methods serially from the owning application thread.
+`setHost()` accepts the same numeric IPv4/IPv6 addresses as the constructor;
+the address is validated by `listen()` using the configured address family.
+`setPort()` rejects values outside 0–65535. To let the OS choose a free port,
+call `setPort(0)`; after a successful `listen()`, `getPort()` returns the assigned
+port. Constructors also accept port zero.
+
+### Connection setup callback
+
+`setOnConnectionCallback()` provides a `std::weak_ptr<ix::WebSocket>` and a
+`ConnectionState` for each accepted connection. Use this API when the application
+needs to retain a handle for later asynchronous sends. Register that connection's
+message callback inside the setup callback, as shown below.
+
+Use `connectionState->getId()` as the key in an application registry of weak
+pointers. Protect a registry shared by connection callbacks and application threads
+with a mutex. To send later, copy the weak pointer while holding the registry lock,
+release that lock, then call `lock()` on the weak pointer and send if it succeeds.
+An expired weak pointer cannot refer to a later connection, even if its allocation
+reuses the same address. Check the send result because the connection can close
+after `lock()` succeeds. Capturing a weak pointer also avoids a cycle between the
+WebSocket and its own callback.
 
 ```cpp
 #include <ixwebsocket/IXWebSocketServer.h>
@@ -307,16 +452,16 @@ std::string host("127.0.0.1"); // If you need this server to be accessible on a 
 ix::WebSocketServer server(port, host);
 
 server.setOnConnectionCallback(
-    [&server](std::weak_ptr<WebSocket> webSocket,
-              std::shared_ptr<ConnectionState> connectionState)
+    [&server](std::weak_ptr<ix::WebSocket> webSocket,
+              std::shared_ptr<ix::ConnectionState> connectionState)
     {
-        std::cout << "Remote ip: " << connectionState->remoteIp << std::endl;
+        std::cout << "Remote ip: " << connectionState->getRemoteIp() << std::endl;
 
         auto ws = webSocket.lock();
         if (ws)
         {
             ws->setOnMessageCallback(
-                [webSocket, connectionState, &server](const ix::WebSocketMessagePtr msg)
+                [webSocket, connectionState, &server](const ix::WebSocketMessagePtr& msg)
                 {
                     if (msg->type == ix::WebSocketMessageType::Open)
                     {
@@ -350,8 +495,8 @@ server.setOnConnectionCallback(
                         }
                     }
                 }
-            }
-        );
+            );
+        }
     }
 );
 
@@ -374,11 +519,11 @@ server.wait();
 
 ```
 
-### New api
+### Client message callback
 
-The new API does not require to use 2 nested callbacks, which is a bit annoying. The real fix is that there was a memory leak due to a shared_ptr cycle, due to passing down a shared_ptr<WebSocket> down to the callbacks.
-
-The webSocket reference is guaranteed to be always valid ; by design the callback will never be invoked with a null webSocket object.
+`setOnClientMessageCallback()` installs one handler for all connections. Its
+WebSocket reference is valid for the duration of the callback. Use the connection
+setup callback above when a weak handle must outlive an individual callback.
 
 ```cpp
 #include <ixwebsocket/IXWebSocketServer.h>
@@ -457,7 +602,113 @@ int pingIntervalSeconds = 45;
 ix::WebSocketServer server(port, host, backlog, maxConnections, handshakeTimeoutSecs, addressFamily, pingIntervalSeconds);
 ```
 
+### Server log callback
+
+By default the server writes internal errors to stderr (and some info messages to stdout). Errors that happen before a connection is fully established — for example a failed TLS handshake when a client presents a bad certificate — cannot be reported through `setOnClientMessageCallback`, since no WebSocket object exists yet at that point.
+
+To capture those messages in your application logs, set a log callback. It applies to `WebSocketServer` as well as `HttpServer`. When a callback is set, messages are delivered to it instead of being written to stderr/stdout.
+
+```cpp
+server.setLogCallback([](ix::LogLevel level, const std::string& msg) {
+    if (level == ix::LogLevel::Error)
+    {
+        myLogger.error(msg);
+    }
+    else
+    {
+        myLogger.info(msg);
+    }
+});
+```
+
 ## HTTP client API
+
+### Connection reuse
+
+Keep an `ix::HttpClient` instance alive to reuse its most recent HTTP/1.1 connection
+for sequential requests to the same scheme, hostname, and port. This also applies
+to requests queued through the asynchronous API and avoids repeating TCP/TLS setup.
+Only one idle connection is retained; requests remain serialized rather than pipelined.
+
+The client consumes the complete response before reusing a connection, including
+chunked trailers and same-origin redirect bodies. `Connection: close` in either
+request or response prevents retention. To close the connection after a request:
+
+```cpp
+auto args = client.createRequest();
+args->extraHeaders["Connection"] = "close";
+auto response = client.get(url, args);
+```
+
+Calling `setTLSOptions()` or `setProxyOptions()` discards the cached connection.
+Configure them before issuing requests. Canceled, malformed,
+and incomplete transfers are closed. If an idle connection closes while a new
+request is starting, a bodyless GET or HEAD can be retried once before any response
+bytes arrive. Uploads and other methods are never automatically replayed after a
+transport failure; applications must decide whether retrying is appropriate.
+
+The built-in `HttpServer` still serves one ordinary HTTP request per connection and
+sends `Connection: close`. Reuse needs a server that supports persistent HTTP.
+### Upgrading an authenticated HTTP connection to WebSocket
+
+`webSocket.connect(httpClient, timeoutSecs)` upgrades the HTTP client's idle
+connection in place. This supports servers that require HTTP authentication and
+the WebSocket upgrade on the same TCP/TLS connection:
+
+```cpp
+ix::HttpClient httpClient;
+// Configure TLS and proxy options on httpClient before the HTTP requests.
+auto args = httpClient.createRequest();
+auto auth = httpClient.post("https://example.com/login", "credentials", args);
+if (auth->errorCode != ix::HttpErrorCode::Ok || auth->statusCode != 200)
+{
+    // Handle authentication failure.
+    return;
+}
+
+ix::WebSocket webSocket;
+webSocket.setUrl("wss://example.com/events");
+webSocket.setExtraHeaders({{"Authorization", "Bearer " + auth->body}});
+webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& message)
+{
+    // Open runs on the connecting thread; messages run on the receiving thread.
+});
+
+auto upgraded = webSocket.connect(httpClient, 5);
+if (!upgraded.success)
+{
+    // No replacement connection or redirect is attempted. Authenticate again if needed.
+    return;
+}
+webSocket.start(); // Receive on the connection that was just upgraded.
+// ...
+webSocket.stop();
+```
+
+The WebSocket must be stopped and closed, with a callback registered. Its `ws://`
+or `wss://` URL must match the HTTP connection's hostname, effective port, and TLS
+mode (`http` to `ws`, `https` to `wss`). The server must support persistent HTTP;
+a response with `Connection: close` leaves no connection available for handoff.
+An active HTTP request makes the upgrade fail immediately. An unavailable, stale,
+or mismatched connection also fails instead of silently opening a new one.
+
+Ownership moves to `WebSocket`, including TLS state and buffered input. Destroying
+`HttpClient` afterward leaves the WebSocket intact; later HTTP requests use a new
+connection. TLS and proxy settings are inherited from the HTTP client. Other
+WebSocket options, including extra headers, compression, subprotocols, and message
+limits, apply normally. Authentication headers and cookies are supplied explicitly
+with `setExtraHeaders()`; they are not copied automatically from HTTP requests.
+
+Once the connection is handed off, automatic reconnection is disabled, including
+when the upgrade is rejected. To repeat connection-bound authentication, stop the
+WebSocket, authenticate through HTTP again, and repeat the handoff. Redirects and
+failed handshakes close the handed-off connection. The HTTP client is not retained.
+Call `start()` only after a successful handoff; on a closed WebSocket, `start()`
+remains the normal entry point for establishing a connection.
+Normal `webSocket.start()` continues to establish and upgrade a single connection
+without involving `HttpClient`.
+
+### Making HTTP requests
 
 ```cpp
 #include <ixwebsocket/IXHttpClient.h>
@@ -560,7 +811,122 @@ bool ok = httpClient.performRequest(args, [](const HttpResponsePtr& response)
 args->cancel = true;
 ```
 
+`performRequest()` copies the request configuration when it is submitted. After
+it returns, reusing the arguments for another URL, body, or headers does not change
+earlier queued requests. Do not modify the configuration concurrently with the
+submission itself. Callbacks are copied, but objects they capture still need to
+remain valid when the callbacks run.
+
+The original `args->cancel` flag remains the cancellation handle, including while
+following redirects. Reusing an arguments object shares that flag across its
+submitted requests; use separate arguments objects for independently cancellable
+requests. HTTP connection reuse is not provided by this behavior.
+
+Automatic HTTP and WebSocket redirects retain caller-supplied `Authorization` and `Cookie`
+headers only while the scheme, hostname and port stay the same. Once a redirect
+changes origin, these headers remain removed for the rest of that redirect chain.
+The caller's original request arguments are preserved. Other custom headers are
+forwarded; applications should avoid putting credentials in those headers when
+following redirects to untrusted destinations.
+
 See this [issue](https://github.com/machinezone/IXWebSocket/issues/209) for links about uploading files with HTTP multipart.
+
+### Uploading large files
+
+Use `HttpRequestArgs::onUploadCallback` to send a request body without loading the
+whole file into a string. Set `bodySize` to its known byte length; it is a 64-bit
+value, so uploads larger than 2 GiB are supported. The client sends a standard
+`Content-Length` request, using a reusable buffer of at most 64 KiB.
+
+```cpp
+#include <fstream>
+#include <ixwebsocket/IXHttpClient.h>
+#include <memory>
+#include <stdexcept>
+
+ix::HttpClient client;
+auto args = client.createRequest();
+auto file = std::make_shared<std::ifstream>("large-file.bin", std::ios::binary | std::ios::ate);
+if (!*file || file->tellg() < 0)
+{
+    throw std::runtime_error("Cannot open upload file");
+}
+args->bodySize = static_cast<uint64_t>(static_cast<std::streamoff>(file->tellg()));
+args->extraHeaders["Content-Type"] = "application/octet-stream";
+args->onUploadCallback = [file](uint64_t offset, char* buffer, size_t capacity) -> size_t
+{
+    file->clear();
+    file->seekg(static_cast<std::streamoff>(offset));
+    file->read(buffer, static_cast<std::streamsize>(capacity));
+    return static_cast<size_t>(file->gcount());
+};
+auto response = client.put("https://example.com/upload", std::string(), args);
+```
+
+The callback receives an absolute body offset and the available buffer capacity.
+Return the number of bytes written, at most that capacity. Short reads are allowed;
+a zero return before `bodySize` bytes, an invalid count, or an exception fails the
+request with `HttpErrorCode::SendError`. Set `args->cancel` to cancel an upload.
+Callbacks must return promptly for cancellation and transfer timeouts to take effect.
+
+Pass an empty string as the body when using the callback. It works with POST, PUT,
+PATCH, and methods enabled through `setForceBody(true)`, for synchronous requests
+and queued requests through `performRequest`. Keep the data source alive until
+completion; the shared pointer in this example also works for asynchronous requests.
+Redirects replay the body from offset zero, so the source must support rereading.
+
+Do not set `Content-Length` yourself or enable `compressRequest` for streamed
+uploads. To use `Transfer-Encoding: chunked`, see below. To upload a multipart
+body, the callback must supply its complete framing and a matching `Content-Type`; the existing
+form-data helpers still assemble their bodies in memory. This API streams outgoing
+client data; the built-in HTTP server still buffers incoming request bodies.
+
+### Chunked request uploads
+
+Set `Transfer-Encoding: chunked` to upload a body whose length is unknown, or when
+an endpoint requires chunked requests. With `onUploadCallback`, `bodySize` is
+ignored and returning zero finishes the body. Throw an exception on a source read
+error; it fails the request with `HttpErrorCode::SendError`.
+
+```cpp
+ix::HttpClient client;
+auto args = client.createRequest();
+auto file = std::make_shared<std::ifstream>("upload.bin", std::ios::binary);
+if (!*file)
+{
+    throw std::runtime_error("Cannot open upload file");
+}
+args->extraHeaders["Transfer-Encoding"] = "chunked";
+args->extraHeaders["Content-Type"] = "application/octet-stream";
+args->onUploadCallback = [file](uint64_t offset, char* buffer, size_t capacity) -> size_t
+{
+    file->clear();
+    file->seekg(static_cast<std::streamoff>(offset));
+    file->read(buffer, static_cast<std::streamsize>(capacity));
+    if (file->bad() || (file->fail() && !file->eof()))
+    {
+        throw std::runtime_error("Cannot read upload file");
+    }
+    return static_cast<size_t>(file->gcount());
+};
+auto response = client.put("https://example.com/upload", std::string(), args);
+```
+
+Include the same C++ headers as the file upload example above. The client supplies
+chunk framing and the terminating chunk, using data chunks of at most 64 KiB.
+You can also set this header with a regular string body. Do not combine it with
+`Content-Length`, request compression, or other transfer codings. Existing uploads
+continue to use `Content-Length` by default. Cancellation and redirect replay work
+as for fixed-length uploads; a 303 redirect switches to GET and drops the body.
+
+For asynchronous uploads, use `HttpClient(true)` and `performRequest` as usual.
+`onChunkCallback` receives **response** data; `onResponseCallback` runs once when
+the request completes. Each request finishes sending its body before reading its
+response; simultaneous request and response streaming is not supported.
+
+The built-in `HttpServer` currently accepts `Content-Length` request bodies and
+buffers them in memory; it does not decode chunked request bodies. Use a server
+that supports chunked requests as the upload endpoint.
 
 ## HTTP server API
 
@@ -568,6 +934,7 @@ See this [issue](https://github.com/machinezone/IXWebSocket/issues/209) for link
 #include <ixwebsocket/IXHttpServer.h>
 
 ix::HttpServer server(port, hostname);
+server.setDocumentRoot("www");
 
 auto res = server.listen();
 if (!res.first)
@@ -578,6 +945,19 @@ if (!res.first)
 
 server.start();
 server.wait();
+```
+
+The built-in static file handler serves the current directory by default. Call
+`setDocumentRoot(path)` before starting the server to select a relative or absolute
+directory. An empty path selects the current directory. Relative paths are resolved
+against the process working directory, and requests for `/` serve `index.html`.
+This setting applies to the built-in handler; custom connection callbacks continue
+to handle their own responses.
+
+The command-line server provides the same option:
+
+```sh
+ws httpd --port 8008 --document-root www
 ```
 
 If you want to handle how requests are processed, implement the setOnConnectionCallback callback, which takes an HttpRequestPtr as input, and returns an HttpResponsePtr. You can look at HttpServer::setDefaultConnectionCallback for a slightly more advanced callback example.
@@ -615,18 +995,48 @@ Then, secure sockets are automatically used when connecting to a `wss://*` url.
 Additional TLS options can be configured by passing a `ix::SocketTLSOptions` instance to the
 `setTLSOptions` on `ix::WebSocket` (or `ix::WebSocketServer` or `ix::HttpServer`)
 
+A TLS-enabled build still creates a plain server listener by default. Enable TLS
+on the listener before calling `listen()`:
+
 ```cpp
-webSocket.setTLSOptions({
-    .certFile = "path/to/cert/file.pem",
-    .keyFile = "path/to/key/file.pem",
-    .caFile = "path/to/trust/bundle/file.pem", // as a file, or in memory buffer in PEM format
-    .tls = true // required in server mode
-});
+ix::SocketTLSOptions serverTLS;
+serverTLS.tls = true;
+serverTLS.certFile = "path/to/server-cert.pem";
+serverTLS.keyFile = "path/to/server-key.pem";
+server.setTLSOptions(serverTLS);
+```
+
+Clients select TLS with a `wss://` URL. For a local server signed by a private CA,
+configure the matching trust bundle before starting the client:
+
+```cpp
+ix::SocketTLSOptions clientTLS;
+clientTLS.caFile = "path/to/ca.pem";
+webSocket.setTLSOptions(clientTLS);
+webSocket.setUrl("wss://localhost:8008");
 ```
 
 Specifying `certFile` and `keyFile` configures the certificate that will be used to communicate with TLS peers.
 
 On a client, this is only necessary for connecting to servers that require a client certificate.
+
+With OpenSSL, mbedTLS, and Network.framework, `certFile` and `keyFile` can each
+contain either a file path or the PEM contents directly, just like `caFile`:
+
+```cpp
+ix::SocketTLSOptions options;
+options.certFile = certificateChainPEM; // Leaf certificate first, then intermediates.
+options.keyFile = privateKeyPEM;        // Matching, unencrypted PEM private key.
+options.caFile = trustedRootsPEM;       // Or a CA file path / "SYSTEM".
+webSocket.setTLSOptions(options);
+```
+
+The same options work for TLS servers (`options.tls = true`). File paths and
+in-memory contents can be mixed; no temporary credential files are created.
+Unencrypted PKCS#8, RSA, and EC PEM keys are supported. Encrypted private keys
+have no password API and are not supported. `getDescription()` redacts in-memory
+PEM contents. SecureTransport does not support in-memory local credentials;
+use Network.framework on macOS for this feature.
 
 On a server, this is necessary for TLS support.
 
@@ -635,6 +1045,13 @@ Specifying `caFile` configures the trusted roots bundle file (in PEM format) tha
  - The special value of `NONE` can be used to disable peer verification; this is only recommended to rule out certificate verification when testing connectivity.
  - If the value contain the special value `-----BEGIN CERTIFICATE-----`, the value will be read from memory, and not from a file. This is convenient on platforms like Android where reading / writing to the file system can be challenging without proper permissions, or without knowing the location of a temp directory.
 
+The Mbed TLS backend currently supports `caFile = "SYSTEM"` only on Windows.
+On other platforms, including macOS, set `caFile` explicitly to the path of a
+trusted PEM CA bundle or its PEM contents, including for publicly trusted servers.
+Otherwise the connection fails with an error explaining the missing configuration.
+Use a bundle containing a trusted root for the server's certificate chain; keep
+hostname and certificate verification enabled.
+
 For a client, specifying `caFile` can be used if connecting to a server that uses a self-signed cert, or when using a custom CA in an internal environment.
 
 For a server, specifying `caFile` implies that:
@@ -642,3 +1059,95 @@ For a server, specifying `caFile` implies that:
 1. It must be signed by one of the trusted roots in the file
 
 By default, a destination's hostname is always validated against the certificate that it presents. To accept certificates with any hostname, set `ix::SocketTLSOptions::disable_hostname_validation` to `true`.
+
+### TLS key logging (OpenSSL)
+
+With OpenSSL 1.1.1 or newer, set `keyLogFile` in your TLS options before connecting
+or starting a TLS server:
+
+```cpp
+ix::SocketTLSOptions options;
+options.keyLogFile = "tls.keys";
+webSocket.setTLSOptions(options);
+```
+
+The file contains TLS session secrets in NSS key-log format, which tools such as
+Wireshark can use to decrypt captured traffic. An empty `keyLogFile` disables this
+logging. Connections append to the file, including across reconnections; multiple
+connections may share a destination. A connection fails if the file cannot be
+opened. Other TLS backends reject this option explicitly.
+
+The `ws` TLS commands accept `--keylog-file` and the `SSLKEYLOGFILE` environment
+variable. An explicit command-line option takes precedence:
+
+```sh
+ws connect wss://example.com/ws --keylog-file tls.keys
+SSLKEYLOGFILE=tls.keys ws connect wss://example.com/ws
+```
+
+The library API uses `keyLogFile` explicitly; environment-variable handling is
+provided by the CLI.
+
+### Network.framework backend on macOS
+
+Build with `USE_NETWORK_FRAMEWORK=ON` to use native TLS for `wss://` and `https://`
+clients and TLS-enabled WebSocket/HTTP servers. Network.framework handles connection
+setup, DNS, and TCP. Application HTTP and WebSocket handling stays in IXWebSocket.
+TLS 1.2 is the minimum; TLS 1.3 is negotiated when supported by the peer.
+
+The existing `SocketTLSOptions` fields apply:
+
+- `certFile` and `keyFile` accept a PEM certificate chain (leaf first) and matching,
+  unencrypted PEM private key. Both are required for a TLS server and optional for a
+  client presenting a certificate. Credentials are imported in memory, without
+  installing them in a keychain.
+- `caFile = "SYSTEM"` uses Apple's trust evaluation and configured system trust.
+  A PEM CA file or in-memory PEM bundle instead restricts trust to those anchors.
+- `caFile = "NONE"` disables peer verification. On a server this also disables the
+  requirement for a client certificate. Other CA settings require client
+  authentication, matching the existing server options.
+- `disable_hostname_validation` skips the client's hostname check while retaining
+  certificate trust evaluation. IP literals are checked against IP SAN entries.
+- Custom `ciphers` strings are currently rejected; leave `ciphers` at `DEFAULT`.
+
+The native server uses a Network.framework listener. `createSocket` cannot adopt an
+existing BSD descriptor for TLS with this backend. The listener requires a numeric
+bind address and uses the framework's TCP listen queue rather than the BSD backlog
+setting. Pending connections are bounded by `maxConnections`. Server TLS handshakes
+have a ten-second limit and are interrupted when the server stops. Client connection
+timeouts use the caller's cancellation callback, including HTTP/WebSocket timeouts.
+
+
+### SOCKS5 client proxies
+
+Configure an outbound SOCKS5 proxy before connecting a WebSocket or issuing HTTP
+requests. The same options apply to HTTP, HTTPS, WS, and WSS:
+
+```cpp
+ix::ProxyOptions proxy;
+proxy.host = "127.0.0.1";
+proxy.port = 1080; // default
+proxy.dnsMode = ix::ProxyOptions::DnsMode::Remote; // default: proxy resolves the destination
+
+webSocket.setProxyOptions(proxy);
+httpClient.setProxyOptions(proxy);
+```
+
+Use `DnsMode::Local` to resolve the destination locally and send an IPv4 or IPv6
+address to the proxy. Numeric destinations are always sent as numeric addresses.
+The proxy's own hostname is resolved locally in both modes. TLS continues to use
+the original destination hostname for SNI and certificate verification.
+
+Set both `proxy.username` and `proxy.password` to offer SOCKS username/password
+authentication as well as the unauthenticated method. Each credential must contain
+1–255 bytes. Proxy authentication takes place before the destination TLS handshake.
+An empty proxy host disables this proxy configuration; call `setProxyOptions({})`
+to clear it. Configure options before use; WebSocket reconnections use the current
+configuration. Proxy negotiation shares the existing connection timeout and
+cancellation mechanism, and failures do not fall back to a direct connection.
+
+SOCKS5 CONNECT is supported for plain sockets, OpenSSL/LibreSSL, Mbed TLS, and
+SecureTransport. SOCKS4 and HTTP CONNECT proxies are not implemented. The native
+Network.framework TLS backend currently returns an explicit unsupported-proxy
+error. Its native SOCKS API failed routing and fragmented-reply checks during
+implementation, so it is not enabled by this feature.

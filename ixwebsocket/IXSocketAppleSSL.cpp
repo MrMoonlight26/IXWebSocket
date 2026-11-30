@@ -68,15 +68,20 @@ namespace ix
 
     OSStatus SocketAppleSSL::readFromSocket(SSLConnectionRef connection, void* data, size_t* len)
     {
-        int fd = (int) (long) connection;
-        if (fd < 0) return errSSLInternal;
+        auto* socket = static_cast<SocketAppleSSL*>(const_cast<void*>(connection));
+        int fd = socket->_sockfd;
+        socket->_handshakeWantsRead = true;
+        if (fd < 0)
+        {
+            return errSSLInternal;
+        }
 
         assert(data != nullptr);
         assert(len != nullptr);
 
         size_t requested_sz = *len;
 
-        ssize_t status = read(fd, data, requested_sz);
+        std::ptrdiff_t status = read(fd, data, requested_sz);
 
         if (status > 0)
         {
@@ -116,14 +121,19 @@ namespace ix
                                            const void* data,
                                            size_t* len)
     {
-        int fd = (int) (long) connection;
-        if (fd < 0) return errSSLInternal;
+        auto* socket = static_cast<SocketAppleSSL*>(const_cast<void*>(connection));
+        int fd = socket->_sockfd;
+        socket->_handshakeWantsRead = false;
+        if (fd < 0)
+        {
+            return errSSLInternal;
+        }
 
         assert(data != nullptr);
         assert(len != nullptr);
 
         size_t to_write_sz = *len;
-        ssize_t status = write(fd, data, to_write_sz);
+        std::ptrdiff_t status = write(fd, data, to_write_sz);
 
         if (status > 0)
         {
@@ -176,38 +186,57 @@ namespace ix
             status = SSLHandshake(_sslContext);
 
             // Interrupt the handshake
-            if (isCancellationRequested())
+            if (isCancellationRequested && isCancellationRequested())
             {
                 errMsg = "Cancellation requested";
                 return errSSLInternal;
+            }
+            if (status == errSSLWouldBlock)
+            {
+                const auto ready = _handshakeWantsRead ? isReadyToRead(10) : isReadyToWrite(10);
+                if (ready == PollResultType::Error)
+                {
+                    errMsg = "Socket error during TLS handshake";
+                    return errSSLInternal;
+                }
             }
         } while (status == errSSLWouldBlock || status == errSSLServerAuthCompleted);
 
         return status;
     }
 
-    // No wait support
     bool SocketAppleSSL::connect(const std::string& host,
                                  int port,
                                  std::string& errMsg,
                                  const CancellationRequest& isCancellationRequested)
     {
+        if (_tlsOptions.isUsingInMemoryCert() || _tlsOptions.isUsingInMemoryKey())
+        {
+            errMsg = "SecureTransport does not support in-memory client credentials; use "
+                     "Network.framework";
+            return false;
+        }
         OSStatus status;
         {
             std::lock_guard<std::mutex> lock(_mutex);
 
-            _sockfd = SocketConnect::connect(host, port, errMsg, isCancellationRequested);
-            if (_sockfd == -1) return false;
+            _sockfd = connectToHost(host, port, errMsg, isCancellationRequested);
+            if (_sockfd == -1)
+            {
+                return false;
+            }
 
             _sslContext = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
 
             SSLSetIOFuncs(
                 _sslContext, SocketAppleSSL::readFromSocket, SocketAppleSSL::writeToSocket);
-            SSLSetConnection(_sslContext, (SSLConnectionRef)(long) _sockfd);
+            SSLSetConnection(_sslContext, this);
             SSLSetProtocolVersionMin(_sslContext, kTLSProtocol12);
 
             if (!_tlsOptions.disable_hostname_validation)
+            {
                 SSLSetPeerDomainName(_sslContext, host.c_str(), host.size());
+            }
 
             if (_tlsOptions.isPeerVerifyDisabled())
             {
@@ -242,16 +271,17 @@ namespace ix
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
-        if (_sslContext == nullptr) return;
-
-        SSLClose(_sslContext);
-        CFRelease(_sslContext);
-        _sslContext = nullptr;
+        if (_sslContext != nullptr)
+        {
+            SSLClose(_sslContext);
+            CFRelease(_sslContext);
+            _sslContext = nullptr;
+        }
 
         Socket::close();
     }
 
-    ssize_t SocketAppleSSL::send(char* buf, size_t nbyte)
+    std::ptrdiff_t SocketAppleSSL::send(char* buf, size_t nbyte)
     {
         OSStatus status = errSSLWouldBlock;
         while (status == errSSLWouldBlock)
@@ -260,28 +290,32 @@ namespace ix
             std::lock_guard<std::mutex> lock(_mutex);
             status = SSLWrite(_sslContext, buf, nbyte, &processed);
 
-            if (processed > 0) return (ssize_t) processed;
+            if (processed > 0)
+            {
+                return (std::ptrdiff_t) processed;
+            }
 
             // The connection was reset, inform the caller that this
             // Socket should close
             if (status == errSSLClosedGraceful || status == errSSLClosedNoNotify ||
                 status == errSSLClosedAbort)
             {
-                errno = ECONNRESET;
+                Socket::setErrno(ECONNRESET);
                 return -1;
             }
 
             if (status == errSSLWouldBlock)
             {
-                errno = EWOULDBLOCK;
+                Socket::setErrno(EWOULDBLOCK);
                 return -1;
             }
         }
+        Socket::setErrno(EIO);
         return -1;
     }
 
     // No wait support
-    ssize_t SocketAppleSSL::recv(void* buf, size_t nbyte)
+    std::ptrdiff_t SocketAppleSSL::recv(void* buf, size_t nbyte)
     {
         OSStatus status = errSSLWouldBlock;
         while (status == errSSLWouldBlock)
@@ -290,23 +324,31 @@ namespace ix
             std::lock_guard<std::mutex> lock(_mutex);
             status = SSLRead(_sslContext, buf, nbyte, &processed);
 
-            if (processed > 0) return (ssize_t) processed;
+            if (processed > 0)
+            {
+                return (std::ptrdiff_t) processed;
+            }
 
             // The connection was reset, inform the caller that this
             // Socket should close
-            if (status == errSSLClosedGraceful || status == errSSLClosedNoNotify ||
-                status == errSSLClosedAbort)
+            if (status == errSSLClosedGraceful)
             {
-                errno = ECONNRESET;
+                Socket::setErrno(0);
+                return 0;
+            }
+            if (status == errSSLClosedNoNotify || status == errSSLClosedAbort)
+            {
+                Socket::setErrno(ECONNRESET);
                 return -1;
             }
 
             if (status == errSSLWouldBlock)
             {
-                errno = EWOULDBLOCK;
+                Socket::setErrno(EWOULDBLOCK);
                 return -1;
             }
         }
+        Socket::setErrno(EIO);
         return -1;
     }
 

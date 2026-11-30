@@ -5,14 +5,19 @@
  *
  *  Adapted from Satori SDK OpenSSL code.
  */
-#ifdef IXWEBSOCKET_USE_OPEN_SSL
+#if defined(IXWEBSOCKET_USE_OPEN_SSL) || defined(IXWEBSOCKET_USE_LIBRE_SSL)
 
 #include "IXSocketOpenSSL.h"
 
+#include "IXNetSystem.h"
 #include "IXSocketConnect.h"
 #include "IXUniquePtr.h"
 #include <cassert>
+#include <climits>
 #include <errno.h>
+#include <fstream>
+#include <memory>
+#include <openssl/pem.h>
 #include <vector>
 #ifdef _WIN32
 #include <shlwapi.h>
@@ -27,6 +32,7 @@
 #ifdef _WIN32
 // For manipulating the certificate store
 #include <windows.h>
+
 #include <wincrypt.h>
 #endif
 
@@ -50,7 +56,8 @@ namespace
         X509_STORE* opensslStore = SSL_CTX_get_cert_store(ssl);
 
         int certificateCount = 0;
-        while ((certificateIterator = CertEnumCertificatesInStore(systemStore, certificateIterator)))
+        while (
+            (certificateIterator = CertEnumCertificatesInStore(systemStore, certificateIterator)))
         {
             X509* x509 = d2i_X509(NULL,
                                   (const unsigned char**) &certificateIterator->pbCertEncoded,
@@ -93,7 +100,9 @@ namespace ix
 
     std::atomic<bool> SocketOpenSSL::_openSSLInitializationSuccessful(false);
     std::once_flag SocketOpenSSL::_openSSLInitFlag;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
     std::vector<std::unique_ptr<std::mutex>> openSSLMutexes;
+#endif
 
     SocketOpenSSL::SocketOpenSSL(const SocketTLSOptions& tlsOptions, int fd)
         : Socket(fd)
@@ -112,7 +121,10 @@ namespace ix
     void SocketOpenSSL::openSSLInitialize()
     {
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-        if (!OPENSSL_init_ssl(OPENSSL_INIT_LOAD_CONFIG, nullptr)) return;
+        if (!OPENSSL_init_ssl(OPENSSL_INIT_LOAD_CONFIG, nullptr))
+        {
+            return;
+        }
 #else
         (void) OPENSSL_config(nullptr);
 
@@ -125,14 +137,15 @@ namespace ix
             }
             CRYPTO_set_locking_callback(SocketOpenSSL::openSSLLockingCallback);
         }
-#endif
 
         (void) OpenSSL_add_ssl_algorithms();
         (void) SSL_load_error_strings();
+#endif
 
         _openSSLInitializationSuccessful = true;
     }
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
     void SocketOpenSSL::openSSLLockingCallback(int mode,
                                                int type,
                                                const char* /*file*/,
@@ -147,6 +160,7 @@ namespace ix
             openSSLMutexes[type]->unlock();
         }
     }
+#endif
 
     std::string SocketOpenSSL::getSSLError(int ret)
     {
@@ -220,15 +234,73 @@ namespace ix
             int options = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_CIPHER_SERVER_PREFERENCE;
 
             SSL_CTX_set_options(ctx, options);
+            if (!configureKeyLogging(ctx, errMsg))
+            {
+                SSL_CTX_free(ctx);
+                return nullptr;
+            }
         }
         return ctx;
+    }
+
+    bool SocketOpenSSL::configureKeyLogging(SSL_CTX* context, std::string& errMsg)
+    {
+        if (_tlsOptions.keyLogFile.empty())
+        {
+            return true;
+        }
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+        std::ofstream file(_tlsOptions.keyLogFile, std::ios::app | std::ios::binary);
+        if (!file)
+        {
+            errMsg = "Cannot open TLS key log file: " + _tlsOptions.keyLogFile;
+            return false;
+        }
+        if (SSL_CTX_set_app_data(context, this) != 1)
+        {
+            errMsg = "Cannot configure TLS key logging";
+            return false;
+        }
+        SSL_CTX_set_keylog_callback(context, keyLogCallback);
+        return true;
+#else
+        (void) context;
+        errMsg = "TLS key logging requires OpenSSL 1.1.1 or newer";
+        return false;
+#endif
+    }
+
+    void SocketOpenSSL::keyLogCallback(const SSL* ssl, const char* line)
+    {
+        auto* socket = static_cast<SocketOpenSSL*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+        if (!socket || !line)
+        {
+            return;
+        }
+        const int savedError = Socket::getErrno();
+        try
+        {
+            // Different connections can append to the same file; keep each line intact.
+            static std::mutex mutex;
+            std::lock_guard<std::mutex> lock(mutex);
+            std::ofstream file(socket->_tlsOptions.keyLogFile, std::ios::app | std::ios::binary);
+            file << line << '\n';
+        }
+        catch (...)
+        {
+            // A debugging log must not throw through OpenSSL's C callback.
+        }
+        Socket::setErrno(savedError);
     }
 
     bool SocketOpenSSL::openSSLAddCARootsFromString(const std::string roots)
     {
         // Create certificate store
         X509_STORE* certificate_store = SSL_CTX_get_cert_store(_ssl_context);
-        if (certificate_store == nullptr) return false;
+        if (certificate_store == nullptr)
+        {
+            return false;
+        }
 
         // Configure to allow intermediate certs
         X509_STORE_set_flags(certificate_store,
@@ -236,7 +308,10 @@ namespace ix
 
         // Create a new buffer and populate it with the roots
         BIO* buffer = BIO_new_mem_buf((void*) roots.c_str(), static_cast<int>(roots.length()));
-        if (buffer == nullptr) return false;
+        if (buffer == nullptr)
+        {
+            return false;
+        }
 
         // Read each root in the buffer and add to the certificate store
         bool success = true;
@@ -279,7 +354,10 @@ namespace ix
         BIO_free(buffer);
 
         // Make sure we loaded at least one certificate.
-        if (number_of_roots == 0) success = false;
+        if (number_of_roots == 0)
+        {
+            success = false;
+        }
 
         return success;
     }
@@ -290,6 +368,8 @@ namespace ix
     bool SocketOpenSSL::checkHost(const std::string& host, const char* pattern)
     {
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
+        (void) host;
+        (void) pattern;
         return true;
 #else
 
@@ -310,7 +390,11 @@ namespace ix
 #endif
                                                std::string& errMsg)
     {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+        X509* server_cert = SSL_get1_peer_certificate(ssl);
+#else
         X509* server_cert = SSL_get_peer_certificate(ssl);
+#endif
         if (server_cert == nullptr)
         {
             errMsg = "OpenSSL failed - peer didn't present a X509 certificate.";
@@ -386,7 +470,7 @@ namespace ix
                 return false;
             }
 
-            if (isCancellationRequested())
+            if (isCancellationRequested && isCancellationRequested())
             {
                 errMsg = "Cancellation requested";
                 return false;
@@ -408,7 +492,12 @@ namespace ix
             bool rc = false;
             if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
             {
-                rc = true;
+                auto ready = reason == SSL_ERROR_WANT_READ ? isReadyToRead(10) : isReadyToWrite(10);
+                rc = ready != PollResultType::Error;
+                if (!rc)
+                {
+                    errMsg = "Socket error during TLS handshake";
+                }
             }
             else
             {
@@ -423,10 +512,16 @@ namespace ix
         }
     }
 
-    bool SocketOpenSSL::openSSLServerHandshake(std::string& errMsg)
+    bool SocketOpenSSL::openSSLServerHandshake(std::string& errMsg,
+                                               const CancellationRequest& isCancellationRequested)
     {
         while (true)
         {
+            if (isCancellationRequested && isCancellationRequested())
+            {
+                errMsg = "Cancellation requested";
+                return false;
+            }
             if (_ssl_connection == nullptr || _ssl_context == nullptr)
             {
                 return false;
@@ -443,7 +538,12 @@ namespace ix
             bool rc = false;
             if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
             {
-                rc = true;
+                auto ready = reason == SSL_ERROR_WANT_READ ? isReadyToRead(10) : isReadyToWrite(10);
+                rc = ready != PollResultType::Error;
+                if (!rc)
+                {
+                    errMsg = "Socket error during TLS handshake";
+                }
             }
             else
             {
@@ -458,33 +558,112 @@ namespace ix
         }
     }
 
+    bool SocketOpenSSL::configureCredentials(std::string& errMsg)
+    {
+        if (_tlsOptions.certFile.empty() != _tlsOptions.keyFile.empty())
+        {
+            errMsg = "certFile and keyFile must be both present, or both absent";
+            return false;
+        }
+        if (!_tlsOptions.hasCertAndKey())
+        {
+            return true;
+        }
+
+        // No password API is exposed. Never prompt on stdin for encrypted keys.
+        SSL_CTX_set_default_passwd_cb(_ssl_context,
+                                      [](char*, int, int, void*) -> int { return 0; });
+        int loaded = 0;
+        if (_tlsOptions.isUsingInMemoryCert())
+        {
+            if (_tlsOptions.certFile.size() > INT_MAX)
+            {
+                errMsg = "PEM certificate chain is too large";
+                return false;
+            }
+            std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+                BIO_new_mem_buf(const_cast<char*>(_tlsOptions.certFile.data()),
+                                static_cast<int>(_tlsOptions.certFile.size())),
+                BIO_free);
+            X509* cert =
+                bio ? PEM_read_bio_X509_AUX(bio.get(), nullptr, nullptr, nullptr) : nullptr;
+            loaded = cert ? SSL_CTX_use_certificate(_ssl_context, cert) : 0;
+            X509_free(cert);
+            while (loaded == 1)
+            {
+                X509* extra = PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr);
+                if (!extra)
+                {
+                    const auto error = ERR_peek_last_error();
+                    if (ERR_GET_LIB(error) == ERR_LIB_PEM &&
+                        ERR_GET_REASON(error) == PEM_R_NO_START_LINE)
+                    {
+                        ERR_clear_error(); // End of the PEM chain, like the file loader.
+                        break;
+                    }
+                    loaded = 0;
+                    break;
+                }
+                // The context owns extra after a successful add.
+                if (SSL_CTX_add_extra_chain_cert(_ssl_context, extra) != 1)
+                {
+                    X509_free(extra);
+                    loaded = 0;
+                }
+            }
+        }
+        else
+        {
+            loaded = SSL_CTX_use_certificate_chain_file(_ssl_context, _tlsOptions.certFile.c_str());
+        }
+        if (loaded != 1)
+        {
+            errMsg = "OpenSSL failed to load certificate chain: ";
+            errMsg += ERR_error_string(ERR_get_error(), nullptr);
+            return false;
+        }
+
+        if (_tlsOptions.isUsingInMemoryKey())
+        {
+            if (_tlsOptions.keyFile.size() > INT_MAX)
+            {
+                errMsg = "PEM private key is too large";
+                return false;
+            }
+            std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+                BIO_new_mem_buf(const_cast<char*>(_tlsOptions.keyFile.data()),
+                                static_cast<int>(_tlsOptions.keyFile.size())),
+                BIO_free);
+            EVP_PKEY* key = bio ? PEM_read_bio_PrivateKey(
+                                      bio.get(),
+                                      nullptr,
+                                      [](char*, int, int, void*) -> int { return 0; },
+                                      nullptr)
+                                : nullptr;
+            loaded = key ? SSL_CTX_use_PrivateKey(_ssl_context, key) : 0;
+            EVP_PKEY_free(key);
+        }
+        else
+        {
+            loaded = SSL_CTX_use_PrivateKey_file(
+                _ssl_context, _tlsOptions.keyFile.c_str(), SSL_FILETYPE_PEM);
+        }
+        if (loaded != 1 || SSL_CTX_check_private_key(_ssl_context) != 1)
+        {
+            // Never include PEM contents (especially private keys) in diagnostics.
+            errMsg = "OpenSSL failed to load private key or certificate/key mismatch: ";
+            errMsg += ERR_error_string(ERR_get_error(), nullptr);
+            return false;
+        }
+        return true;
+    }
+
     bool SocketOpenSSL::handleTLSOptions(std::string& errMsg)
     {
         ERR_clear_error();
-        if (_tlsOptions.hasCertAndKey())
+        if (!configureCredentials(errMsg))
         {
-            if (SSL_CTX_use_certificate_chain_file(_ssl_context, _tlsOptions.certFile.c_str()) != 1)
-            {
-                auto sslErr = ERR_get_error();
-                errMsg = "OpenSSL failed - SSL_CTX_use_certificate_chain_file(\"" +
-                         _tlsOptions.certFile + "\") failed: ";
-                errMsg += ERR_error_string(sslErr, nullptr);
-            }
-            else if (SSL_CTX_use_PrivateKey_file(
-                         _ssl_context, _tlsOptions.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
-            {
-                auto sslErr = ERR_get_error();
-                errMsg = "OpenSSL failed - SSL_CTX_use_PrivateKey_file(\"" + _tlsOptions.keyFile +
-                         "\") failed: ";
-                errMsg += ERR_error_string(sslErr, nullptr);
-            }
-            else if (!SSL_CTX_check_private_key(_ssl_context))
-            {
-                auto sslErr = ERR_get_error();
-                errMsg = "OpenSSL failed - cert/key mismatch(\"" + _tlsOptions.certFile + ", " +
-                         _tlsOptions.keyFile + "\")";
-                errMsg += ERR_error_string(sslErr, nullptr);
-            }
+            return false;
         }
 
         ERR_clear_error();
@@ -563,6 +742,12 @@ namespace ix
 
     bool SocketOpenSSL::accept(std::string& errMsg)
     {
+        return accept(errMsg, CancellationRequest());
+    }
+
+    bool SocketOpenSSL::accept(std::string& errMsg,
+                               const CancellationRequest& isCancellationRequested)
+    {
         bool handshakeSuccessful = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
@@ -605,27 +790,16 @@ namespace ix
                 return false;
             }
 
-            ERR_clear_error();
-            if (_tlsOptions.hasCertAndKey())
+            if (!configureKeyLogging(_ssl_context, errMsg))
             {
-                if (SSL_CTX_use_certificate_chain_file(_ssl_context,
-                                                       _tlsOptions.certFile.c_str()) != 1)
-                {
-                    auto sslErr = ERR_get_error();
-                    errMsg = "OpenSSL failed - SSL_CTX_use_certificate_chain_file(\"" +
-                             _tlsOptions.certFile + "\") failed: ";
-                    errMsg += ERR_error_string(sslErr, nullptr);
-                }
-                else if (SSL_CTX_use_PrivateKey_file(
-                             _ssl_context, _tlsOptions.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
-                {
-                    auto sslErr = ERR_get_error();
-                    errMsg = "OpenSSL failed - SSL_CTX_use_PrivateKey_file(\"" +
-                             _tlsOptions.keyFile + "\") failed: ";
-                    errMsg += ERR_error_string(sslErr, nullptr);
-                }
+                return false;
             }
 
+            ERR_clear_error();
+            if (!configureCredentials(errMsg))
+            {
+                return false;
+            }
 
             ERR_clear_error();
             if (!_tlsOptions.isPeerVerifyDisabled())
@@ -702,11 +876,13 @@ namespace ix
                 return false;
             }
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
             SSL_set_ecdh_auto(_ssl_connection, 1);
+#endif
 
             SSL_set_fd(_ssl_connection, _sockfd);
 
-            handshakeSuccessful = openSSLServerHandshake(errMsg);
+            handshakeSuccessful = openSSLServerHandshake(errMsg, isCancellationRequested);
         }
 
         if (!handshakeSuccessful)
@@ -733,8 +909,11 @@ namespace ix
                 return false;
             }
 
-            _sockfd = SocketConnect::connect(host, port, errMsg, isCancellationRequested);
-            if (_sockfd == -1) return false;
+            _sockfd = connectToHost(host, port, errMsg, isCancellationRequested);
+            if (_sockfd == -1)
+            {
+                return false;
+            }
 
             _ssl_context = openSSLCreateContext(errMsg);
             if (_ssl_context == nullptr)
@@ -768,7 +947,21 @@ namespace ix
             if (!_tlsOptions.disable_hostname_validation)
             {
                 X509_VERIFY_PARAM* param = SSL_get0_param(_ssl_connection);
-                X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+
+                // When the host is an IP address (literal IPv4 or IPv6), it must be
+                // validated against the certificate's iPAddress SAN entries rather
+                // than the dNSName ones. X509_VERIFY_PARAM_set1_host only checks
+                // dNSName / CN, so it would always fail for IP literals.
+                struct in6_addr addr;
+                if (ix::inet_pton(AF_INET, host.c_str(), &addr) == 1 ||
+                    ix::inet_pton(AF_INET6, host.c_str(), &addr) == 1)
+                {
+                    X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str());
+                }
+                else
+                {
+                    X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+                }
             }
 #endif
             handshakeSuccessful = openSSLClientHandshake(host, errMsg, isCancellationRequested);
@@ -801,7 +994,7 @@ namespace ix
         Socket::close();
     }
 
-    ssize_t SocketOpenSSL::send(char* buf, size_t nbyte)
+    std::ptrdiff_t SocketOpenSSL::send(char* buf, size_t nbyte)
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
@@ -811,7 +1004,7 @@ namespace ix
         }
 
         ERR_clear_error();
-        ssize_t write_result = SSL_write(_ssl_connection, buf, (int) nbyte);
+        std::ptrdiff_t write_result = SSL_write(_ssl_connection, buf, (int) nbyte);
         int reason = SSL_get_error(_ssl_connection, (int) write_result);
 
         if (reason == SSL_ERROR_NONE)
@@ -820,44 +1013,43 @@ namespace ix
         }
         else if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
         {
-            errno = EWOULDBLOCK;
+            Socket::setErrno(EWOULDBLOCK);
             return -1;
         }
         else
         {
+            Socket::setErrno(EIO);
             return -1;
         }
     }
 
-    ssize_t SocketOpenSSL::recv(void* buf, size_t nbyte)
+    std::ptrdiff_t SocketOpenSSL::recv(void* buf, size_t nbyte)
     {
-        while (true)
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_ssl_connection == nullptr || _ssl_context == nullptr)
         {
-            std::lock_guard<std::mutex> lock(_mutex);
-
-            if (_ssl_connection == nullptr || _ssl_context == nullptr)
-            {
-                return 0;
-            }
-
-            ERR_clear_error();
-            ssize_t read_result = SSL_read(_ssl_connection, buf, (int) nbyte);
-
-            if (read_result > 0)
-            {
-                return read_result;
-            }
-
-            int reason = SSL_get_error(_ssl_connection, (int) read_result);
-
-            if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE)
-            {
-                errno = EWOULDBLOCK;
-            }
-            return -1;
+            Socket::setErrno(0);
+            return 0;
         }
+
+        ERR_clear_error();
+        const int result = SSL_read(_ssl_connection, buf, static_cast<int>(nbyte));
+        if (result > 0)
+        {
+            return result;
+        }
+
+        const int reason = SSL_get_error(_ssl_connection, result);
+        if (reason == SSL_ERROR_ZERO_RETURN)
+        {
+            Socket::setErrno(0);
+            return 0;
+        }
+        Socket::setErrno(
+            reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE ? EWOULDBLOCK : EIO);
+        return -1;
     }
 
 } // namespace ix
 
-#endif // IXWEBSOCKET_USE_OPEN_SSL
+#endif // defined(IXWEBSOCKET_USE_OPEN_SSL) || defined(IXWEBSOCKET_USE_LIBRE_SSL)

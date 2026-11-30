@@ -41,6 +41,7 @@
 #include "IXUtf8Validator.h"
 #include "IXWebSocketHandshake.h"
 #include "IXWebSocketHttpHeaders.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
@@ -61,6 +62,7 @@ namespace ix
     WebSocketTransport::WebSocketTransport()
         : _useMask(true)
         , _blockingSend(false)
+        , _sendTimeoutSecs(-1)
         , _receivedMessageCompressed(false)
         , _readyState(ReadyState::CLOSED)
         , _closeCode(WebSocketCloseConstants::kInternalErrorCode)
@@ -91,26 +93,36 @@ namespace ix
         const WebSocketPerMessageDeflateOptions& perMessageDeflateOptions,
         const SocketTLSOptions& socketTLSOptions,
         bool enablePong,
-        int pingIntervalSecs)
+        int pingIntervalSecs,
+        const ProxyOptions& proxyOptions,
+        uint64_t maxMessageSize)
     {
         _perMessageDeflateOptions = perMessageDeflateOptions;
         _enablePerMessageDeflate = _perMessageDeflateOptions.enabled();
         _socketTLSOptions = socketTLSOptions;
+        _proxyOptions = proxyOptions;
         _enablePong = enablePong;
         _pingIntervalSecs = pingIntervalSecs;
+        _maxMessageSize = maxMessageSize;
     }
 
     // Client
-    WebSocketInitResult WebSocketTransport::connectToUrl(const std::string& url,
-                                                         const WebSocketHttpHeaders& headers,
-                                                         int timeoutSecs)
+    WebSocketInitResult WebSocketTransport::connectToUrl(
+        const std::string& url,
+        const WebSocketHttpHeaders& headers,
+        int timeoutSecs,
+        const std::vector<std::string>& disabledDefaultHeaders,
+        std::unique_ptr<Socket> connectedSocket)
     {
+        resetConnectionState();
         std::lock_guard<std::mutex> lock(_socketMutex);
 
         std::string protocol, host, path, query;
         int port;
         std::string remoteUrl(url);
+        WebSocketHttpHeaders requestHeaders(headers);
 
+        const bool alreadyConnected = static_cast<bool>(connectedSocket);
         WebSocketInitResult result;
         const int maxRedirections = 10;
 
@@ -125,7 +137,9 @@ namespace ix
 
             std::string errorMsg;
             bool tls = protocol == "wss";
-            _socket = createSocket(tls, -1, errorMsg, _socketTLSOptions);
+            _socket = alreadyConnected
+                          ? std::move(connectedSocket)
+                          : createSocket(tls, -1, errorMsg, _socketTLSOptions, _proxyOptions);
             _perMessageDeflate = ix::make_unique<WebSocketPerMessageDeflate>();
 
             if (!_socket)
@@ -139,10 +153,17 @@ namespace ix
                                                   _perMessageDeflateOptions,
                                                   _enablePerMessageDeflate);
 
-            result = webSocketHandshake.clientHandshake(
-                remoteUrl, headers, protocol, host, path, port, timeoutSecs);
+            result = webSocketHandshake.clientHandshake(remoteUrl,
+                                                        requestHeaders,
+                                                        protocol,
+                                                        host,
+                                                        path,
+                                                        port,
+                                                        timeoutSecs,
+                                                        disabledDefaultHeaders,
+                                                        alreadyConnected);
 
-            if (result.http_status >= 300 && result.http_status < 400)
+            if (!alreadyConnected && result.http_status >= 300 && result.http_status < 400)
             {
                 auto it = result.headers.find("Location");
                 if (it == result.headers.end())
@@ -154,6 +175,11 @@ namespace ix
                     break;
                 }
 
+                if (!UrlParser::isSameOrigin(remoteUrl, it->second))
+                {
+                    requestHeaders.erase("Authorization");
+                    requestHeaders.erase("Cookie");
+                }
                 remoteUrl = it->second;
                 continue;
             }
@@ -161,6 +187,11 @@ namespace ix
             if (result.success)
             {
                 setReadyState(ReadyState::OPEN);
+            }
+            else if (alreadyConnected)
+            {
+                // An unsuccessful upgrade cannot return to HTTP or reconnect implicitly.
+                _socket.reset();
             }
             return result;
         }
@@ -172,13 +203,16 @@ namespace ix
     WebSocketInitResult WebSocketTransport::connectToSocket(std::unique_ptr<Socket> socket,
                                                             int timeoutSecs,
                                                             bool enablePerMessageDeflate,
-                                                            HttpRequestPtr request)
+                                                            HttpRequestPtr request,
+                                                            int sendTimeoutSecs)
     {
+        resetConnectionState();
         std::lock_guard<std::mutex> lock(_socketMutex);
 
         // Server should not mask the data it sends to the client
         _useMask = false;
         _blockingSend = true;
+        _sendTimeoutSecs = sendTimeoutSecs;
 
         _socket = std::move(socket);
         _perMessageDeflate = ix::make_unique<WebSocketPerMessageDeflate>();
@@ -212,8 +246,13 @@ namespace ix
         std::lock_guard<std::mutex> lock(_setReadyStateMutex);
 
         // No state change, return
-        if (_readyState == readyState) return;
+        if (_readyState == readyState)
+        {
+            return;
+        }
 
+        // Callbacks must observe the new state, including reentrant close() calls.
+        _readyState = readyState;
         if (readyState == ReadyState::CLOSED)
         {
             if (_onCloseCallback)
@@ -230,8 +269,6 @@ namespace ix
             initTimePointsAfterConnect();
             _pongReceived = false;
         }
-
-        _readyState = readyState;
     }
 
     void WebSocketTransport::setOnCloseCallback(const OnCloseCallback& onCloseCallback)
@@ -250,7 +287,10 @@ namespace ix
     // Only consider send PING time points for that computation.
     bool WebSocketTransport::pingIntervalExceeded()
     {
-        if (_pingIntervalSecs <= 0) return false;
+        if (_pingIntervalSecs <= 0)
+        {
+            return false;
+        }
 
         std::lock_guard<std::mutex> lock(_lastSendPingTimePointMutex);
         auto now = std::chrono::steady_clock::now();
@@ -313,6 +353,10 @@ namespace ix
 
     WebSocketTransport::PollResult WebSocketTransport::poll()
     {
+        if (isAbnormalClose())
+        {
+            return PollResult::AbnormalClose;
+        }
         if (_readyState == ReadyState::OPEN)
         {
             if (pingIntervalExceeded())
@@ -378,13 +422,16 @@ namespace ix
                 return PollResult::AbnormalClose;
             }
         }
-        else if (pollResult == PollResultType::Error)
+        else if (pollResult == PollResultType::Error || pollResult == PollResultType::CloseRequest)
         {
             closeSocket();
+            // Let dispatch consume buffered frames and finish the state transition.
+            return PollResult::AbnormalClose;
         }
-        else if (pollResult == PollResultType::CloseRequest)
+
+        if (isAbnormalClose())
         {
-            closeSocket();
+            return PollResult::AbnormalClose;
         }
 
         if (_readyState == ReadyState::CLOSING && closingDelayExceeded())
@@ -398,10 +445,28 @@ namespace ix
         return PollResult::Succeeded;
     }
 
+    void WebSocketTransport::resetConnectionState()
+    {
+        // Frames and fragments belong to one connection and cannot be replayed on another.
+        // Take this lock before _socketMutex, matching sendOnSocket()'s lock order.
+        std::lock_guard<std::mutex> lock(_txbufMutex);
+        _txbuf.clear();
+        _txbufPending.clear();
+        _txbufPendingOffset = 0;
+        _rxbuf.clear();
+        _rxbufWanted = 0;
+        _chunks.clear();
+        _fragmentedMessageSize = 0;
+        _utf8Validator.reset();
+        _validatedBytes = 0;
+        _fragmentedMessageKind = MessageKind::MSG_TEXT;
+        _receivedMessageCompressed = false;
+    }
+
     bool WebSocketTransport::isSendBufferEmpty() const
     {
         std::lock_guard<std::mutex> lock(_txbufMutex);
-        return _txbuf.empty();
+        return _txbuf.empty() && _txbufPending.empty();
     }
 
     template<class Iterator>
@@ -436,6 +501,43 @@ namespace ix
         }
     }
 
+    bool WebSocketTransport::validateFramePayload(const wsheader_type& ws)
+    {
+        if (_readyState != ReadyState::OPEN)
+        {
+            return true;
+        }
+        const bool text = ws.opcode == wsheader_type::TEXT_FRAME && _chunks.empty() &&
+                          !(_enablePerMessageDeflate && ws.rsv1);
+        const bool continuation = ws.opcode == wsheader_type::CONTINUATION && !_chunks.empty() &&
+                                  _fragmentedMessageKind == MessageKind::MSG_TEXT &&
+                                  !_receivedMessageCompressed;
+        if (!text && !continuation)
+        {
+            return true;
+        }
+        if (text && _validatedBytes == 0)
+        {
+            _utf8Validator.reset();
+        }
+
+        const auto available =
+            (std::min) (static_cast<uint64_t>(_rxbuf.size() - ws.header_size), ws.N);
+        for (; _validatedBytes < available; ++_validatedBytes)
+        {
+            uint8_t byte = _rxbuf[ws.header_size + _validatedBytes];
+            if (ws.mask)
+            {
+                byte ^= ws.masking_key[_validatedBytes & 3];
+            }
+            if (!_utf8Validator.consume(byte))
+            {
+                return false;
+            }
+        }
+        return !ws.fin || available != ws.N || _utf8Validator.complete();
+    }
+
     //
     // http://tools.ietf.org/html/rfc6455#section-5.2  Base Framing Protocol
     //
@@ -461,28 +563,35 @@ namespace ix
     void WebSocketTransport::dispatch(WebSocketTransport::PollResult pollResult,
                                       const OnMessageCallback& onMessageCallback)
     {
-        while (true)
+        // Keep processing the close handshake while CLOSING, but stop once CLOSED.
+        while (_readyState != ReadyState::CLOSED)
         {
             wsheader_type ws;
-            if (_rxbuf.size() < 2) break;                /* Need at least 2 */
+            if (_rxbuf.size() < 2)
+            {
+                break; /* Need at least 2 */
+            }
             const uint8_t* data = (uint8_t*) &_rxbuf[0]; // peek, but don't consume
             ws.fin = (data[0] & 0x80) == 0x80;
             ws.rsv1 = (data[0] & 0x40) == 0x40;
             ws.rsv2 = (data[0] & 0x20) == 0x20;
             ws.rsv3 = (data[0] & 0x10) == 0x10;
-            ws.opcode = (wsheader_type::opcode_type)(data[0] & 0x0f);
+            ws.opcode = (wsheader_type::opcode_type) (data[0] & 0x0f);
             ws.mask = (data[1] & 0x80) == 0x80;
             ws.N0 = (data[1] & 0x7f);
             ws.header_size =
                 2 + (ws.N0 == 126 ? 2 : 0) + (ws.N0 == 127 ? 8 : 0) + (ws.mask ? 4 : 0);
-            if (_rxbuf.size() < ws.header_size) break; /* Need: ws.header_size - _rxbuf.size() */
+            if (_rxbuf.size() < ws.header_size)
+            {
+                break; /* Need: ws.header_size - _rxbuf.size() */
+            }
 
             if ((ws.rsv1 && !_enablePerMessageDeflate) || ws.rsv2 || ws.rsv3)
             {
                 close(WebSocketCloseConstants::kProtocolErrorCode,
                       WebSocketCloseConstants::kProtocolErrorReservedBitUsed,
                       _rxbuf.size());
-                return;
+                break;
             }
 
             //
@@ -520,7 +629,7 @@ namespace ix
             else
             {
                 // invalid payload length according to the spec. bail out
-                return;
+                break;
             }
 
             if (ws.mask)
@@ -542,16 +651,62 @@ namespace ix
             const uint64_t maxFrameSize(1ULL << 63);
             if (ws.N > maxFrameSize)
             {
-                return;
+                break;
+            }
+
+            const bool dataFrame = ws.opcode == wsheader_type::TEXT_FRAME ||
+                                   ws.opcode == wsheader_type::BINARY_FRAME ||
+                                   ws.opcode == wsheader_type::CONTINUATION;
+            const bool controlFrame = ws.opcode == wsheader_type::CLOSE ||
+                                      ws.opcode == wsheader_type::PING ||
+                                      ws.opcode == wsheader_type::PONG;
+            if (_readyState == ReadyState::OPEN && controlFrame && ws.N > 125)
+            {
+                close(WebSocketCloseConstants::kProtocolErrorCode,
+                      WebSocketCloseConstants::kProtocolErrorMessage);
+                break;
+            }
+            // Reject declared lengths before waiting for or buffering the frame payload.
+            if (dataFrame && _maxMessageSize &&
+                (ws.N > _maxMessageSize || _fragmentedMessageSize > _maxMessageSize - ws.N))
+            {
+                close(WebSocketCloseConstants::kMessageTooBigCode,
+                      WebSocketCloseConstants::kMessageTooBigMessage);
+                break;
+            }
+
+            // Check available text bytes even when TCP has not delivered the whole frame.
+            if (!validateFramePayload(ws))
+            {
+                close(WebSocketCloseConstants::kInvalidFramePayloadData,
+                      WebSocketCloseConstants::kInvalidFramePayloadDataMessage);
+                break;
             }
 
             if (_rxbuf.size() < ws.header_size + ws.N)
             {
                 _rxbufWanted = ws.header_size + ws.N;
-                return; /* Need: ws.header_size+ws.N - _rxbuf.size() */
+                break; /* Need: ws.header_size+ws.N - _rxbuf.size() */
             }
 
             _rxbufWanted = 0;
+            _validatedBytes = 0;
+
+            // After sending Close, consume buffered frames only to find the peer's Close.
+            // In particular, never send a Pong or deliver more data while CLOSING (#620).
+            if (_readyState == ReadyState::CLOSING && ws.opcode != wsheader_type::CLOSE)
+            {
+                _rxbuf.erase(_rxbuf.begin(), _rxbuf.begin() + ws.header_size + (size_t) ws.N);
+                continue;
+            }
+
+            if (ws.opcode == wsheader_type::CLOSE && ws.N > 125)
+            {
+                close(WebSocketCloseConstants::kProtocolErrorCode,
+                      WebSocketCloseConstants::kProtocolErrorMessage);
+                _rxbuf.erase(_rxbuf.begin(), _rxbuf.begin() + ws.header_size + (size_t) ws.N);
+                continue;
+            }
 
             if (!ws.fin && (ws.opcode == wsheader_type::PING || ws.opcode == wsheader_type::PONG ||
                             ws.opcode == wsheader_type::CLOSE))
@@ -559,7 +714,7 @@ namespace ix
                 // Control messages should not be fragmented
                 close(WebSocketCloseConstants::kProtocolErrorCode,
                       WebSocketCloseConstants::kProtocolErrorCodeControlMessageFragmented);
-                return;
+                break;
             }
 
             unmaskReceiveBuffer(ws);
@@ -615,7 +770,18 @@ namespace ix
                     // the internal buffer which is slow and can let the internal OS
                     // receive buffer fill out.
                     //
-                    _chunks.emplace_back(frameData);
+                    // Coalesce tiny fragments so frame metadata cannot grow without
+                    // bound for empty fragments or dwarf the configured byte limit.
+                    if (!_chunks.empty() && _chunks.back().size() < kChunkSize &&
+                        frameData.size() < kChunkSize)
+                    {
+                        _chunks.back() += frameData;
+                    }
+                    else if (!frameData.empty() || _chunks.empty())
+                    {
+                        _chunks.emplace_back(std::move(frameData));
+                    }
+                    _fragmentedMessageSize += ws.N;
 
                     if (ws.fin)
                     {
@@ -625,6 +791,7 @@ namespace ix
                                     onMessageCallback);
 
                         _chunks.clear();
+                        _fragmentedMessageSize = 0;
                         _receivedMessageCompressed = false;
                     }
                     else
@@ -641,7 +808,7 @@ namespace ix
                     // Unexpected frame type
                     close(WebSocketCloseConstants::kProtocolErrorCode,
                           WebSocketCloseConstants::kProtocolErrorPingPayloadOversized);
-                    return;
+                    break;
                 }
 
                 if (_enablePong)
@@ -719,15 +886,10 @@ namespace ix
                 }
                 else
                 {
-                    // we got the CLOSE frame answer from our close, so we can close the connection
-                    // if the code/reason are the same
-                    bool identicalReason = _closeCode == code && getCloseReason() == reason;
-
-                    if (identicalReason)
-                    {
-                        bool remote = false;
-                        closeSocketAndSwitchToClosedState(code, reason, _rxbuf.size(), remote);
-                    }
+                    // A peer may reply with a different status/reason. Receiving its Close
+                    // completes the handshake; retain our original local close notification.
+                    closeSocketAndSwitchToClosedState(
+                        _closeCode, getCloseReason(), _rxbuf.size(), false);
                 }
             }
             else
@@ -742,8 +904,8 @@ namespace ix
             _rxbuf.erase(_rxbuf.begin(), _rxbuf.begin() + ws.header_size + (size_t) ws.N);
         }
 
-        // if an abnormal closure was raised in poll, and nothing else triggered a CLOSED state in
-        // the received and processed data then close the connection
+        // Finish a failed poll even if parsing stopped on an incomplete or invalid frame.
+        // A buffered Close frame may already have closed the connection with its own code.
         if (pollResult != PollResult::Succeeded)
         {
             _rxbuf.clear();
@@ -790,12 +952,26 @@ namespace ix
                                          bool compressedMessage,
                                          const OnMessageCallback& onMessageCallback)
     {
+        // A previous frame or callback may have started closing the connection.
+        if (_readyState != ReadyState::OPEN)
+        {
+            return;
+        }
+
         size_t wireSize = message.size();
 
         // When the RSV1 bit is 1 it means the message is compressed
         if (compressedMessage && messageKind != MessageKind::FRAGMENT)
         {
-            bool success = _perMessageDeflate->decompress(message, _decompressedMessage);
+            bool limitExceeded = false;
+            bool success = _perMessageDeflate->decompress(
+                message, _decompressedMessage, _maxMessageSize, &limitExceeded);
+            if (limitExceeded)
+            {
+                close(WebSocketCloseConstants::kMessageTooBigCode,
+                      WebSocketCloseConstants::kMessageTooBigMessage);
+                return;
+            }
 
             if (messageKind == MessageKind::MSG_TEXT && !validateUtf8(_decompressedMessage))
             {
@@ -809,15 +985,7 @@ namespace ix
         }
         else
         {
-            if (messageKind == MessageKind::MSG_TEXT && !validateUtf8(message))
-            {
-                close(WebSocketCloseConstants::kInvalidFramePayloadData,
-                      WebSocketCloseConstants::kInvalidFramePayloadDataMessage);
-            }
-            else
-            {
-                onMessageCallback(message, wireSize, false, messageKind);
-            }
+            onMessageCallback(message, wireSize, false, messageKind);
         }
     }
 
@@ -834,7 +1002,8 @@ namespace ix
                                                    bool compress,
                                                    const OnProgressCallback& onProgressCallback)
     {
-        if (_readyState != ReadyState::OPEN && _readyState != ReadyState::CLOSING)
+        if (isAbnormalClose() ||
+            (_readyState != ReadyState::OPEN && _readyState != ReadyState::CLOSING))
         {
             return WebSocketSendInfo(false);
         }
@@ -958,7 +1127,7 @@ namespace ix
         masking_key[0] = (x >> 24);
         masking_key[1] = (x >> 16) & 0xff;
         masking_key[2] = (x >> 8) & 0xff;
-        masking_key[3] = (x) &0xff;
+        masking_key[3] = (x) & 0xff;
 
         std::vector<uint8_t> header;
         header.assign(2 + (message_size >= 126 ? 2 : 0) + (message_size >= 65536 ? 6 : 0) +
@@ -1063,16 +1232,35 @@ namespace ix
             wsheader_type::TEXT_FRAME, message, _enablePerMessageDeflate, onProgressCallback);
     }
 
+    bool WebSocketTransport::isAbnormalClose() const
+    {
+        return _readyState == ReadyState::CLOSING &&
+               _closeCode == WebSocketCloseConstants::kAbnormalCloseCode;
+    }
+
     bool WebSocketTransport::sendOnSocket()
     {
-        std::lock_guard<std::mutex> lock(_txbufMutex);
-
-        while (_txbuf.size())
+        std::unique_lock<std::mutex> lock(_txbufMutex);
+        if (isAbnormalClose() || _readyState == ReadyState::CLOSED)
         {
-            ssize_t ret = 0;
+            _txbuf.clear();
+            _txbufPending.clear();
+            _txbufPendingOffset = 0;
+            return false;
+        }
+
+        while (!_txbufPending.empty() || !_txbuf.empty())
+        {
+            if (_txbufPending.empty())
             {
-                std::lock_guard<std::mutex> lock(_socketMutex);
-                ret = _socket->send((char*) &_txbuf[0], _txbuf.size());
+                // Detach the batch without copying; appending frames cannot change a retry.
+                _txbufPending.swap(_txbuf);
+            }
+            std::ptrdiff_t ret = 0;
+            {
+                std::lock_guard<std::mutex> socketLock(_socketMutex);
+                ret = _socket->send((char*) _txbufPending.data() + _txbufPendingOffset,
+                                    _txbufPending.size() - _txbufPendingOffset);
             }
 
             if (ret < 0 && Socket::isWaitNeeded())
@@ -1081,16 +1269,20 @@ namespace ix
             }
             else if (ret <= 0)
             {
-                closeSocket();
-                if (_readyState != ReadyState::CLOSING)
-                {
-                    setReadyState(ReadyState::CLOSED);
-                }
+                // close() takes the send-buffer lock when discarding an aborted connection.
+                lock.unlock();
+                close(WebSocketCloseConstants::kAbnormalCloseCode,
+                      WebSocketCloseConstants::kAbnormalCloseMessage);
                 return false;
             }
             else
             {
-                _txbuf.erase(_txbuf.begin(), _txbuf.begin() + ret);
+                _txbufPendingOffset += static_cast<size_t>(ret);
+                if (_txbufPendingOffset == _txbufPending.size())
+                {
+                    _txbufPending.clear();
+                    _txbufPendingOffset = 0;
+                }
             }
         }
 
@@ -1108,12 +1300,18 @@ namespace ix
             //
             // Further, not reading everything from the socket will eventually
             // result in back pressure for the client.
-            if (_rxbufWanted == 0 && _rxbuf.size() >= kChunkSize) break;
+            if (_rxbufWanted == 0 && _rxbuf.size() >= kChunkSize)
+            {
+                break;
+            }
 
             // There's also no point in reading more bytes than needed.
-            if (_rxbufWanted > 0 && _rxbuf.size() >= _rxbufWanted) break;
+            if (_rxbufWanted > 0 && _rxbuf.size() >= _rxbufWanted)
+            {
+                break;
+            }
 
-            ssize_t ret = _socket->recv((char*) &_readbuf[0], _readbuf.size());
+            std::ptrdiff_t ret = _socket->recv((char*) &_readbuf[0], _readbuf.size());
 
             if (ret < 0 && Socket::isWaitNeeded())
             {
@@ -1131,6 +1329,10 @@ namespace ix
             else
             {
                 _rxbuf.insert(_rxbuf.end(), _readbuf.begin(), _readbuf.begin() + ret);
+                if (isAbnormalClose())
+                {
+                    break;
+                }
             }
         }
 
@@ -1195,15 +1397,62 @@ namespace ix
     {
         _requestInitCancellation = true;
 
-        if (_readyState == ReadyState::CLOSING || _readyState == ReadyState::CLOSED)
+        bool startedClose = false;
+        // Keep the terminal-state fast path: close callbacks run under the state
+        // mutex and may call close() again while the transport is CLOSING.
+        if (_readyState != ReadyState::CLOSING && _readyState != ReadyState::CLOSED)
+        {
+            std::lock_guard<std::mutex> lock(_setReadyStateMutex);
+            // Shutdown may have completed while waiting for the lock. Never move
+            // CLOSED back to CLOSING or replace another caller's close request.
+            if (_readyState != ReadyState::CLOSING && _readyState != ReadyState::CLOSED)
+            {
+                if (closeWireSize == 0)
+                {
+                    closeWireSize = reason.size();
+                }
+                setCloseReason(reason);
+                _closeCode = code;
+                _closeWireSize = closeWireSize;
+                _closeRemote = remote;
+
+                {
+                    std::lock_guard<std::mutex> timeLock(_closingTimePointMutex);
+                    _closingTimePoint = std::chrono::steady_clock::now();
+                }
+                // CLOSING has no transition side effects. The state mutex is
+                // already held, so calling setReadyState() here would deadlock.
+                _readyState = ReadyState::CLOSING;
+                startedClose = true;
+            }
+        }
+
+        // An abnormal close has no handshake. Discard pending output and let the I/O
+        // thread close the socket and deliver the terminal callback. Never send 1006 on wire.
+        if (code == WebSocketCloseConstants::kAbnormalCloseCode)
+        {
+            {
+                std::lock_guard<std::mutex> lock(_txbufMutex);
+                _txbuf.clear();
+                _txbufPending.clear();
+                _txbufPendingOffset = 0;
+            }
+            if (_readyState != ReadyState::CLOSED)
+            {
+                wakeUpFromPoll(SelectInterrupt::kCloseRequest);
+            }
+            return;
+        }
+
+        if (!startedClose)
         {
             // Wake up the socket polling thread, as
             // Socket::isReadyToRead() might be still waiting the
             // interrupt event to happen.
             bool wakeUpPoll = false;
             {
-              std::lock_guard<std::mutex> lock(_socketMutex);
-              wakeUpPoll = (_socket && _socket->isWakeUpFromPollSupported());
+                std::lock_guard<std::mutex> lock(_socketMutex);
+                wakeUpPoll = (_socket && _socket->isWakeUpFromPollSupported());
             }
             if (wakeUpPoll)
             {
@@ -1211,22 +1460,6 @@ namespace ix
             }
             return;
         }
-
-        if (closeWireSize == 0)
-        {
-            closeWireSize = reason.size();
-        }
-
-        setCloseReason(reason);
-        _closeCode = code;
-        _closeWireSize = closeWireSize;
-        _closeRemote = remote;
-
-        {
-            std::lock_guard<std::mutex> lock(_closingTimePointMutex);
-            _closingTimePoint = std::chrono::steady_clock::now();
-        }
-        setReadyState(ReadyState::CLOSING);
 
         sendCloseFrame(code, reason);
 
@@ -1237,11 +1470,28 @@ namespace ix
     size_t WebSocketTransport::bufferedAmount() const
     {
         std::lock_guard<std::mutex> lock(_txbufMutex);
-        return _txbuf.size();
+        return _txbuf.size() + _txbufPending.size() - _txbufPendingOffset;
     }
 
     bool WebSocketTransport::flushSendBuffer()
     {
+        auto start = std::chrono::steady_clock::now();
+
+        // timeoutMs tracks how long to wait before forcefully
+        // closing the socket when sending runs into a timeout.
+        std::chrono::seconds timeoutSecs(0);
+        if (_sendTimeoutSecs > 0)
+        {
+            timeoutSecs = std::chrono::seconds(_sendTimeoutSecs);
+        }
+        else if (_pingIntervalSecs > 0)
+        {
+            // If a pingInterval is set, use it as a timeout because if we cannot
+            // send out any data for pingInterval seconds, we may as well disconnet
+            // the client.
+            timeoutSecs = std::chrono::seconds(_pingIntervalSecs);
+        }
+
         while (!isSendBufferEmpty() && !_requestInitCancellation)
         {
             // Wait with a 10ms timeout until the socket is ready to write.
@@ -1250,8 +1500,8 @@ namespace ix
 
             if (result == PollResultType::Error)
             {
-                closeSocket();
-                setReadyState(ReadyState::CLOSED);
+                close(WebSocketCloseConstants::kAbnormalCloseCode,
+                      WebSocketCloseConstants::kAbnormalCloseMessage);
                 return false;
             }
             else if (result == PollResultType::ReadyForWrite)
@@ -1261,9 +1511,21 @@ namespace ix
                     return false;
                 }
             }
+            else if (result == PollResultType::Timeout && timeoutSecs.count() > 0)
+            {
+                auto now = std::chrono::steady_clock::now();
+                // Timeout error and exceeded the allocated timeout: Treat
+                // as abnormal close and use "Send Timeout" for the reason.
+                if (now > start + timeoutSecs)
+                {
+                    close(WebSocketCloseConstants::kAbnormalCloseCode,
+                          WebSocketCloseConstants::kSendTimeoutMessage);
+                    return false;
+                }
+            }
         }
 
-        return true;
+        return _readyState != ReadyState::CLOSED && !isAbnormalClose();
     }
 
     void WebSocketTransport::setCloseReason(const std::string& reason)

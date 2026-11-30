@@ -9,6 +9,7 @@
 #include "IXProgressCallback.h"
 #include "IXWebSocketHttpHeaders.h"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <tuple>
 #include <unordered_map>
@@ -74,12 +75,20 @@ namespace ix
     using Logger = std::function<void(const std::string&)>;
     using OnResponseCallback = std::function<void(const HttpResponsePtr&)>;
 
+    // Fill up to capacity bytes at the absolute body offset.
+    // Return 0 at EOF in chunked mode; before bodySize in fixed-length mode it is an error.
+    using OnUploadCallback = std::function<size_t(uint64_t offset, char* buffer, size_t capacity)>;
+
     struct HttpRequestArgs
     {
         std::string url;
         std::string verb;
         WebSocketHttpHeaders extraHeaders;
         std::string body;
+        // Optional streamed request body. Fixed-length uploads use bodySize;
+        // Transfer-Encoding: chunked ignores it and reads until the callback returns 0.
+        uint64_t bodySize = 0;
+        OnUploadCallback onUploadCallback;
         std::string multipartBoundary;
         int connectTimeout = 60;
         int transferTimeout = 1800;
@@ -125,7 +134,9 @@ namespace ix
     public:
         static std::tuple<bool, std::string, HttpRequestPtr> parseRequest(
             std::unique_ptr<Socket>& socket, int timeoutSecs);
-        static bool sendResponse(HttpResponsePtr response, std::unique_ptr<Socket>& socket);
+        static bool sendResponse(HttpResponsePtr response,
+                                 std::unique_ptr<Socket>& socket,
+                                 bool closeConnection = false);
 
         static std::pair<std::string, int> parseStatusLine(const std::string& line);
         static std::tuple<std::string, std::string, std::string> parseRequestLine(

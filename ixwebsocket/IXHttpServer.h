@@ -8,6 +8,7 @@
 
 #include "IXHttp.h"
 #include "IXWebSocket.h"
+#include "IXWebSocketExport.h"
 #include "IXWebSocketServer.h"
 #include <functional>
 #include <memory>
@@ -35,6 +36,9 @@ namespace ix
 
         void setOnConnectionCallback(const OnConnectionCallback& callback);
 
+        // Configure before starting the server. An empty root selects the current directory.
+        void setDocumentRoot(const std::string& documentRoot);
+
         void makeRedirectServer(const std::string& redirectUrl);
 
         void makeDebugServer();
@@ -44,8 +48,9 @@ namespace ix
     private:
         // Member variables
         OnConnectionCallback _onConnectionCallback;
+        std::string _documentRoot = ".";
 
-        const static int kDefaultTimeoutSecs;
+        IXWEBSOCKET_EXPORT const static int kDefaultTimeoutSecs;
         int _timeoutSecs;
 
         // Methods

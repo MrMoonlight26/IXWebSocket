@@ -12,6 +12,7 @@ namespace ix
     const uint16_t WebSocketCloseConstants::kInternalErrorCode(1011);
     const uint16_t WebSocketCloseConstants::kAbnormalCloseCode(1006);
     const uint16_t WebSocketCloseConstants::kInvalidFramePayloadData(1007);
+    const uint16_t WebSocketCloseConstants::kMessageTooBigCode(1009);
     const uint16_t WebSocketCloseConstants::kProtocolErrorCode(1002);
     const uint16_t WebSocketCloseConstants::kNoStatusCodeErrorCode(1005);
 
@@ -19,6 +20,7 @@ namespace ix
     const std::string WebSocketCloseConstants::kInternalErrorMessage("Internal error");
     const std::string WebSocketCloseConstants::kAbnormalCloseMessage("Abnormal closure");
     const std::string WebSocketCloseConstants::kPingTimeoutMessage("Ping timeout");
+    const std::string WebSocketCloseConstants::kSendTimeoutMessage("Send timeout");
     const std::string WebSocketCloseConstants::kProtocolErrorMessage("Protocol error");
     const std::string WebSocketCloseConstants::kNoStatusCodeErrorMessage("No status code");
     const std::string WebSocketCloseConstants::kProtocolErrorReservedBitUsed("Reserved bit used");
@@ -32,5 +34,6 @@ namespace ix
         "Fragmentation: continuation opcode out of sequence");
     const std::string WebSocketCloseConstants::kInvalidFramePayloadDataMessage(
         "Invalid frame payload data");
+    const std::string WebSocketCloseConstants::kMessageTooBigMessage("Message too big");
     const std::string WebSocketCloseConstants::kInvalidCloseCodeMessage("Invalid close code");
 } // namespace ix
